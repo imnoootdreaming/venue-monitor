@@ -8,6 +8,7 @@ if __name__ == "__main__" and sys.version_info[:2] != (3, 12):
 
 import argparse
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from datetime import date, datetime, time, timedelta, timezone
 import json
@@ -59,7 +60,15 @@ def settings():
     channel = os.getenv("NOTIFY_CHANNEL") or cfg["channel"]
     if channel not in ("bark", "ntfy", "desktop", "serverchan", "wecom"):
         raise ValueError("未知通知渠道")
-    return n, channel
+    return n, notification_channels(channel, cfg.get("desktop_notifications", True))
+
+
+def notification_channels(primary, desktop_enabled):
+    if type(desktop_enabled) is not bool:
+        raise ValueError("desktop_notifications 应为 true 或 false")
+    if desktop_enabled and primary != "desktop":
+        return (primary, "desktop")
+    return (primary,)
 
 
 def build_reader():
@@ -99,10 +108,15 @@ def read_day(reader, day):
 
 def database(location):
     db = sqlite3.connect(location)
+    db.execute("PRAGMA foreign_keys = ON")
     db.execute("""CREATE TABLE IF NOT EXISTS openings(
         day TEXT, start TEXT, end TEXT, court TEXT, pending INTEGER NOT NULL,
         PRIMARY KEY(day,start,end,court))""")
     db.execute("CREATE TABLE IF NOT EXISTS login_alert(channel TEXT PRIMARY KEY)")
+    db.execute("""CREATE TABLE IF NOT EXISTS opening_receipts(
+        day TEXT, start TEXT, end TEXT, court TEXT, channel TEXT NOT NULL,
+        PRIMARY KEY(day,start,end,court,channel),
+        FOREIGN KEY(day,start,end,court) REFERENCES openings(day,start,end,court) ON DELETE CASCADE)""")
     return db
 
 
@@ -211,6 +225,23 @@ def notify(channel, title, body):
 READ_ERRORS = (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError)
 
 
+def deliver(notices, send):
+    if not notices:
+        return
+    with ThreadPoolExecutor(max_workers=len(notices)) as pool:
+        futures = {pool.submit(send, channel, *notice): channel for channel, notice in notices.items()}
+        for future in as_completed(futures):
+            channel = futures[future]
+            try:
+                future.result()
+            except READ_ERRORS as exc:
+                LOG.error("%s 通知失败：%s", channel, exc)
+                yield channel, False
+            else:
+                LOG.info("%s 已受理通知", channel)
+                yield channel, True
+
+
 def observations(reader, today, read=None):
     days = (today, today + timedelta(days=1))
     if reader == "http":
@@ -232,7 +263,9 @@ def observations(reader, today, read=None):
             yield day, slots, None
 
 
-def poll(db, reader, channel, at=None, read=None, send=notify):
+def poll(db, reader, channels, at=None, read=None, send=notify):
+    if isinstance(channels, str):
+        channels = (channels,)
     at = at or now()
     with db:
         db.execute("DELETE FROM openings WHERE day < ?", (at.date().isoformat(),))
@@ -241,14 +274,12 @@ def poll(db, reader, channel, at=None, read=None, send=notify):
     for day, slots, exc in observations(reader, at.date(), read):
         if isinstance(exc, LoginRequired):
             LOG.warning("%s，余量未知", exc)
-            if not db.execute("SELECT 1 FROM login_alert WHERE channel=?", (channel,)).fetchone():
-                try:
-                    send(channel, "翔安羽毛球 · 需要重新登录",
-                         "请在电脑上登录厦大体育，在项目目录运行 uv run --locked --group binding python monitor.py bind。程序将在下一轮继续检查。"
-                         if reader == "http" else "请在电脑上登录厦大体育，回到翔安校区羽毛球场详情页。")
-                except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
-                    LOG.error("登录提醒发送失败，将在下次确认需登录时重试：%s", error)
-                else:
+            notice = ("翔安羽毛球 · 需要重新登录",
+                      "请在电脑上登录厦大体育，在项目目录运行 uv run --locked --group binding python monitor.py bind。程序将在下一轮继续检查。"
+                      if reader == "http" else "请在电脑上登录厦大体育，回到翔安校区羽毛球场详情页。")
+            received = {ch for ch, in db.execute("SELECT channel FROM login_alert")}
+            for channel, success in deliver({ch: notice for ch in channels if ch not in received}, send):
+                if success:
                     with db:
                         db.execute("INSERT INTO login_alert VALUES (?)", (channel,))
             return False
@@ -261,17 +292,25 @@ def poll(db, reader, channel, at=None, read=None, send=notify):
         LOG.info("%s 已读取 110 个目标格，可预约 %d 格，待提醒 %d 格", day, len(slots), len(fresh))
         if not fresh:
             continue
-        title, body = message(fresh, slots)
-        LOG.info("%s\n%s", title, body)
-        try:
-            send(channel, title, body)
-        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
-            LOG.error("通知失败，下一轮核实仍空闲后重试：%s", exc)
-            ok = False
-            continue
+        LOG.info("%s\n%s", *message(fresh, slots))
+        received = defaultdict(set)
+        for day_key, start, end, court, channel in db.execute(
+                "SELECT day,start,end,court,channel FROM opening_receipts WHERE day=?", (day.isoformat(),)):
+            received[channel].add((day_key, start, end, court))
+        fresh = set(fresh)
+        pending = {ch: fresh - received[ch] for ch in channels}
+        notices = {ch: message(batch, slots) for ch, batch in pending.items() if batch}
+        retry = set()
+        for channel, success in deliver(notices, send):
+            if success:
+                with db:
+                    db.executemany("INSERT INTO opening_receipts VALUES (?,?,?,?,?)",
+                                   [(*s, channel) for s in pending[channel]])
+            else:
+                retry.update(pending[channel])
+                ok = False
         with db:
-            db.executemany("UPDATE openings SET pending=0 WHERE day=? AND start=? AND end=? AND court=?", fresh)
-        LOG.info("%s 已受理本轮通知", channel)
+            db.executemany("UPDATE openings SET pending=0 WHERE day=? AND start=? AND end=? AND court=?", fresh - retry)
     if valid_days == 2:
         with db:
             db.execute("DELETE FROM login_alert")
@@ -321,20 +360,15 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                         handlers=[logging.StreamHandler(), RotatingFileHandler(
                             DATA/"monitor.log", maxBytes=1_000_000, backupCount=3, encoding="utf-8")])
-    minutes, channel = settings()
+    minutes, channels = settings()
     if action == "bind":
         http_inventory.bind_monitor()
         LOG.info("已验证场次查询，本人会话已加密保存。")
         return 0
-    if action in ("run", "once"):
-        if channel == "bark":
-            bark_key()
-        elif channel == "ntfy":
-            ntfy_topic()
     if action == "test-notify":
-        notify(channel, "翔安羽毛球 · 通知测试", "测试消息。正式提醒会列出日期、时段和场号。")
-        LOG.info("%s 已受理测试通知", channel)
-        return 0
+        notice = ("翔安羽毛球 · 通知测试", "测试消息。正式提醒会列出日期、时段和场号。")
+        results = dict(deliver(dict.fromkeys(channels, notice), notify))
+        return 0 if all(results.values()) else 1
     with single_monitor():
         if action == "build":
             LOG.info("Windows 读取器已编译：%s", build_reader())
@@ -359,14 +393,14 @@ def main():
         db = database(DATA/"state.sqlite3")
         try:
             if action == "once":
-                return 0 if poll(db, reader, channel) else 1
-            LOG.info("监控已启动，每 %d 分钟检查两天余量，渠道 %s，Ctrl+C 停止", minutes, channel)
+                return 0 if poll(db, reader, channels) else 1
+            LOG.info("监控已启动，每 %d 分钟检查两天余量，渠道 %s，Ctrl+C 停止", minutes, " + ".join(channels))
             due = now()
             while True:
                 current = now()
                 opening, closing = window(current.date())
                 if current >= due and opening <= current < closing+timedelta(minutes=1):
-                    poll(db, reader, channel, current)
+                    poll(db, reader, channels, current)
                     due = next_tick(current, now(), minutes)
                 elif current >= due:
                     due = opening if current < opening else opening+timedelta(days=1)

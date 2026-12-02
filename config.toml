@@ -2,3 +2,5 @@
 interval_minutes = 1
 # .env 的 NOTIFY_CHANNEL 优先。可选 bark、ntfy、desktop、serverchan、wecom。
 channel = "bark"
+# 选择手机渠道时，同时发送 Windows 桌面通知。
+desktop_notifications = true
