@@ -51,13 +51,13 @@ uv 根据锁文件准备 Python 3.12 和项目的 `.venv`。首次安装需要�
 
 ## 通知配置
 
-| 设备或渠道 | 本机 `.env` 设置 |
-|---|---|
-| Windows 桌面 | `NOTIFY_CHANNEL=desktop`，无需密钥 |
-| iPhone · Bark | `NOTIFY_CHANNEL=bark`，将 Bark 应用显示的设备密钥填入 `BARK_DEVICE_KEY`。只填密钥部分 |
-| Android · ntfy | `NOTIFY_CHANNEL=ntfy`，将主题名填入 `NTFY_TOPIC`。在手机 ntfy 应用选择 `https://ntfy.sh` 并订阅相同主题；使用受保护主题时，电脑另填有发布权限的 `NTFY_TOKEN`，手机使用有读取权限的账号 |
-| 微信 · Server 酱 | `NOTIFY_CHANNEL=serverchan`，在 `SERVERCHAN_SENDKEY` 填自己的 SendKey |
-| 企业微信群机器人 | `NOTIFY_CHANNEL=wecom`，在 `WECOM_WEBHOOK` 填目标群机器人的完整 Webhook |
+| 设备或渠道       | 本机 `.env` 设置                                                                                                                                                                       |
+| ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Windows 桌面     | `NOTIFY_CHANNEL=desktop`，无需密钥                                                                                                                                                     |
+| iPhone · Bark    | `NOTIFY_CHANNEL=bark`，将 Bark 应用显示的设备密钥填入 `BARK_DEVICE_KEY`。只填密钥部分                                                                                                  |
+| Android · ntfy   | `NOTIFY_CHANNEL=ntfy`，将主题名填入 `NTFY_TOPIC`。在手机 ntfy 应用选择 `https://ntfy.sh` 并订阅相同主题；使用受保护主题时，电脑另填有发布权限的 `NTFY_TOKEN`，手机使用有读取权限的账号 |
+| 微信 · Server 酱 | `NOTIFY_CHANNEL=serverchan`，在 `SERVERCHAN_SENDKEY` 填自己的 SendKey                                                                                                                  |
+| 企业微信群机器人 | `NOTIFY_CHANNEL=wecom`，在 `WECOM_WEBHOOK` 填目标群机器人的完整 Webhook                                                                                                                |
 
 Android 用户可以在 PowerShell 运行 `[guid]::NewGuid().ToString('N')` 生成随机主题。公开主题的名称也应保密。iPhone、Android 均需允许应用显示系统通知。[Bark iOS](https://apps.apple.com/cn/app/id1403753865) · [ntfy 手机指南与下载](https://docs.ntfy.sh/subscribe/phone/)
 
