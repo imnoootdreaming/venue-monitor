@@ -1,0 +1,15 @@
+.runtime/
+tests_http/.local-diagnostics/
+.venv/
+__pycache__/
+*.pyc
+.env
+.env.*
+!.env.example
+dist/
+*.dpapi
+*.sqlite3*
+*.log
+*.log.*
+/羽毛球预约交接包.zip
+/羽毛球预约交接包/

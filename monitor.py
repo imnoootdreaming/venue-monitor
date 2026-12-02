@@ -1,0 +1,385 @@
+"""翔安羽毛球空场提醒。Python 3.12，Windows 桌面。"""
+import sys
+
+# An existing Conda shell may have an older Python than the project runtime.
+if __name__ == "__main__" and sys.version_info[:2] != (3, 12):
+    from bootstrap import launch
+    sys.exit(launch(sys.argv[1:]))
+
+import argparse
+from collections import defaultdict
+from contextlib import contextmanager
+from datetime import date, datetime, time, timedelta, timezone
+import json
+import logging
+from logging.handlers import RotatingFileHandler
+import os
+from pathlib import Path
+import re
+import sqlite3
+import subprocess
+import time as clock
+import tomllib
+import urllib.parse
+import urllib.request
+import urllib.error
+import http_inventory
+from http_inventory import LoginRequired
+
+try:
+    from dotenv import dotenv_values
+except ModuleNotFoundError as exc:
+    if __name__ != "__main__" or exc.name != "dotenv" or sys.prefix != sys.base_prefix:
+        raise
+    from bootstrap import launch
+    sys.exit(launch(sys.argv[1:]))
+
+ROOT = Path(__file__).resolve().parent
+DATA = ROOT / ".runtime"
+CST = timezone(timedelta(hours=8))
+VENUE = "翔安校区羽毛球场"
+LOG = logging.getLogger("monitor")
+
+
+def now():
+    return datetime.now(CST)
+
+
+def settings():
+    local = dotenv_values(ROOT / ".env", encoding="utf-8-sig", interpolate=False)
+    for key in ("NOTIFY_CHANNEL", "BARK_DEVICE_KEY", "NTFY_TOPIC", "NTFY_TOKEN",
+                "SERVERCHAN_SENDKEY", "WECOM_WEBHOOK"):
+        if local.get(key) is not None:
+            os.environ[key] = local[key]
+    with (ROOT / "config.toml").open("rb") as f:
+        cfg = tomllib.load(f)
+    n = cfg["interval_minutes"]
+    if type(n) is not int or not 1 <= n <= 600:
+        raise ValueError("interval_minutes 应为 1–600 的整数")
+    channel = os.getenv("NOTIFY_CHANNEL") or cfg["channel"]
+    if channel not in ("bark", "ntfy", "desktop", "serverchan", "wecom"):
+        raise ValueError("未知通知渠道")
+    return n, channel
+
+
+def build_reader():
+    fw = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319"
+    source = ROOT / "windows/VenueReader.cs"
+    binary = DATA / "VenueReader.exe"
+    if binary.exists() and binary.stat().st_mtime_ns >= source.stat().st_mtime_ns:
+        return binary
+    temp = DATA / f"VenueReader-{os.getpid()}.exe"
+    refs = [fw / "WPF" / name for name in ("WindowsBase.dll", "UIAutomationTypes.dll", "UIAutomationClient.dll")]
+    subprocess.run([str(fw / "csc.exe"), "/nologo", "/codepage:65001", f"/out:{temp}",
+                    *(f"/r:{p}" for p in refs), "/r:System.Drawing.dll", "/r:System.Web.Extensions.dll",
+                    str(source)], check=True, timeout=45)
+    temp.replace(binary)
+    return binary
+
+
+def read_day(reader, day):
+    result = subprocess.run([str(reader), day.isoformat()], capture_output=True,
+                            encoding="utf-8", errors="replace", timeout=35)
+    if result.returncode == 2:
+        raise LoginRequired("厦大体育需要重新登录")
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or "读取器退出")
+    data = json.loads(result.stdout)
+    if data["date"] != day.isoformat() or not isinstance(data["slots"], list):
+        raise ValueError("读取器返回日期或格式不符")
+    slots = set()
+    for item in data["slots"]:
+        court, start, end = (item[k] for k in ("court", "start", "end"))
+        if (not re.fullmatch(r"0[1-9]|10", court) or not re.fullmatch(r"1\d:00|20:00", start)
+                or end != f"{int(start[:2])+1:02}:00"):
+            raise ValueError("场次表的场号或时段不符合已核实布局")
+        slots.add((day.isoformat(), start, end, court))
+    return slots
+
+
+def database(location):
+    db = sqlite3.connect(location)
+    db.execute("""CREATE TABLE IF NOT EXISTS openings(
+        day TEXT, start TEXT, end TEXT, court TEXT, pending INTEGER NOT NULL,
+        PRIMARY KEY(day,start,end,court))""")
+    db.execute("CREATE TABLE IF NOT EXISTS login_alert(channel TEXT PRIMARY KEY)")
+    return db
+
+
+def record(db, day, slots, at):
+    """Replace only a successfully observed day. Pending alerts survive a restart."""
+    active = {s for s in slots if s[0] == day.isoformat() and
+              datetime.combine(day, time.fromisoformat(s[2]), CST) > at}
+    with db:
+        previous = set(db.execute("SELECT day,start,end,court FROM openings WHERE day=?", (day.isoformat(),)))
+        db.executemany("DELETE FROM openings WHERE day=? AND start=? AND end=? AND court=?", previous-active)
+        db.executemany("INSERT INTO openings VALUES (?,?,?,?,1)", active-previous)
+    return sorted(s for s in db.execute(
+        "SELECT day,start,end,court FROM openings WHERE day=? AND pending=1", (day.isoformat(),)))
+
+
+def message(slots, prices=None):
+    grouped = defaultdict(list)
+    for day, start, end, court in sorted(slots):
+        price = prices.get((day, start, end, court)) if isinstance(prices, dict) else None
+        grouped[(day, start, end, price)].append(court)
+    lines = []
+    for (day, start, end, price), courts in grouped.items():
+        weekday = "一二三四五六日"[date.fromisoformat(day).weekday()]
+        fee = f"　¥{price}" if price is not None else ""
+        lines.append(f"{day} 周{weekday} {start}–{end}　{'、'.join(courts)} 号场{fee}")
+    return f"翔安羽毛球 · 新发现 {len(slots)} 个空场时段", "\n".join(lines)
+
+
+def bark_key():
+    key = os.getenv("BARK_DEVICE_KEY", "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", key):
+        raise ValueError("请在本机设置 BARK_DEVICE_KEY，只填 api.day.app 推送地址中的设备密钥")
+    return key
+
+
+def ntfy_topic():
+    topic = os.getenv("NTFY_TOPIC", "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", topic):
+        raise ValueError("请在 .env 设置 NTFY_TOPIC，使用 1–64 位字母、数字、下划线或短横线")
+    return topic
+
+
+def notify(channel, title, body):
+    if channel == "desktop":
+        env = {**os.environ, "BADMINTON_NOTICE_TITLE": title, "BADMINTON_NOTICE_BODY": body}
+        powershell = Path(os.environ["WINDIR"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        result = subprocess.run([str(powershell), "-NoProfile", "-NonInteractive", "-File",
+                                 str(ROOT / "windows/notify.ps1")], env=env, capture_output=True, timeout=20)
+        if result.returncode:
+            try:
+                detail = result.stderr.decode("utf-8")
+            except UnicodeDecodeError:
+                detail = result.stderr.decode("oem", errors="replace")
+            raise RuntimeError(f"Windows 通知调用失败（退出码 {result.returncode}）：{detail.strip()[:800]}")
+        return
+    expected_code = 0
+    if channel == "ntfy":
+        url = "https://ntfy.sh/"
+        topic = ntfy_topic()
+        payload = json.dumps({"topic": topic, "title": title, "message": body},
+                             ensure_ascii=False).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+    elif channel == "bark":
+        url = "https://api.day.app/push"
+        payload = json.dumps({"device_key": bark_key(), "title": title, "body": body,
+                              "group": VENUE}, ensure_ascii=False).encode("utf-8")
+        headers = {"Content-Type": "application/json; charset=utf-8"}
+        result_key = "code"
+        expected_code = 200
+    elif channel == "serverchan":
+        key = os.getenv("SERVERCHAN_SENDKEY", "")
+        if not re.fullmatch(r"SCT[A-Za-z0-9]+", key):
+            raise ValueError("请在本机设置 Server 酱 Turbo 的 SERVERCHAN_SENDKEY")
+        url = f"https://sctapi.ftqq.com/{key}.send"
+        payload = urllib.parse.urlencode({"title": title, "desp": body.replace("\n","\n\n")}).encode()
+        headers = {"Content-Type": "application/x-www-form-urlencoded"}
+        result_key = "code"
+    else:
+        url = os.getenv("WECOM_WEBHOOK", "")
+        if not re.fullmatch(r"https://qyapi\.weixin\.qq\.com/cgi-bin/webhook/send\?key=[A-Za-z0-9-]+", url):
+            raise ValueError("请在本机设置有效的 WECOM_WEBHOOK")
+        payload = json.dumps({"msgtype":"text", "text":{"content":title+"\n"+body}}, ensure_ascii=False).encode()
+        headers = {"Content-Type": "application/json"}
+        result_key = "errcode"
+    try:
+        request = urllib.request.Request(url, payload, headers)
+        if channel == "ntfy" and os.getenv("NTFY_TOKEN"):
+            request.add_unredirected_header("Authorization", "Bearer " + os.environ["NTFY_TOKEN"])
+        with urllib.request.urlopen(request, timeout=12) as response:
+            reply = json.load(response)
+        if channel == "ntfy":
+            if not (isinstance(reply, dict) and reply.get("event") == "message"
+                    and reply.get("topic") == topic and reply.get("id")):
+                raise RuntimeError("ntfy 未返回该主题的消息确认")
+            return
+        code = reply[result_key]
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"推送服务返回 HTTP {exc.code}") from None
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        # URLs contain secrets. Only log the exception class.
+        raise RuntimeError(f"推送请求失败 ({type(exc).__name__})") from None
+    if type(code) is not int or code != expected_code:
+        raise RuntimeError("推送服务未受理：" + (str(code) if type(code) is int else "响应码格式异常"))
+
+
+READ_ERRORS = (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError)
+
+
+def observations(reader, today, read=None):
+    days = (today, today + timedelta(days=1))
+    if reader == "http":
+        try:
+            data, config, areas = http_inventory.fetch_inventory()
+        except READ_ERRORS as error:
+            for day in days:
+                yield day, None, error
+            return
+    for day in days:
+        try:
+            if reader == "http":
+                slots = http_inventory.slots_for_day(data, config, day, areas)
+            else:
+                slots = (read or read_day)(reader, day)
+        except READ_ERRORS as error:
+            yield day, None, error
+        else:
+            yield day, slots, None
+
+
+def poll(db, reader, channel, at=None, read=None, send=notify):
+    at = at or now()
+    with db:
+        db.execute("DELETE FROM openings WHERE day < ?", (at.date().isoformat(),))
+    ok = True
+    valid_days = 0
+    for day, slots, exc in observations(reader, at.date(), read):
+        if isinstance(exc, LoginRequired):
+            LOG.warning("%s，余量未知", exc)
+            if not db.execute("SELECT 1 FROM login_alert WHERE channel=?", (channel,)).fetchone():
+                try:
+                    send(channel, "翔安羽毛球 · 需要重新登录",
+                         "请在电脑上登录厦大体育，在项目目录运行 uv run --locked --group binding python monitor.py bind。程序将在下一轮继续检查。"
+                         if reader == "http" else "请在电脑上登录厦大体育，回到翔安校区羽毛球场详情页。")
+                except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
+                    LOG.error("登录提醒发送失败，将在下次确认需登录时重试：%s", error)
+                else:
+                    with db:
+                        db.execute("INSERT INTO login_alert VALUES (?)", (channel,))
+            return False
+        if exc is not None:
+            LOG.warning("%s 余量未知：%s", day, exc)
+            ok = False
+            continue
+        fresh = record(db, day, slots, at)
+        valid_days += 1
+        LOG.info("%s 已读取 110 个目标格，可预约 %d 格，待提醒 %d 格", day, len(slots), len(fresh))
+        if not fresh:
+            continue
+        title, body = message(fresh, slots)
+        LOG.info("%s\n%s", title, body)
+        try:
+            send(channel, title, body)
+        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+            LOG.error("通知失败，下一轮核实仍空闲后重试：%s", exc)
+            ok = False
+            continue
+        with db:
+            db.executemany("UPDATE openings SET pending=0 WHERE day=? AND start=? AND end=? AND court=?", fresh)
+        LOG.info("%s 已受理本轮通知", channel)
+    if valid_days == 2:
+        with db:
+            db.execute("DELETE FROM login_alert")
+    return ok
+
+
+def window(day):
+    return (datetime.combine(day,time(9),CST), datetime.combine(day,time(19),CST))
+
+
+def next_tick(started, finished, minutes):
+    opening, closing = window(finished.date())
+    if finished < opening:
+        return opening
+    if finished >= closing:
+        return opening + timedelta(days=1)
+    candidate = started + timedelta(minutes=minutes)
+    if candidate <= finished:
+        candidate = finished + timedelta(minutes=minutes)
+    return min(candidate, closing)
+
+
+@contextmanager
+def single_monitor():
+    import msvcrt
+    with (DATA / "monitor.lock").open("a+b") as f:
+        f.seek(0)
+        try:
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            raise RuntimeError("已有一个监控进程在运行") from None
+        try:
+            yield
+        finally:
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=["run","once","inspect","test-notify","build","bind"])
+    parser.add_argument("--backend", choices=["http", "desktop"], default="http",
+                        help="http 后台查询（默认），desktop 前台读取")
+    args = parser.parse_args()
+    action = args.action
+    DATA.mkdir(exist_ok=True)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
+                        handlers=[logging.StreamHandler(), RotatingFileHandler(
+                            DATA/"monitor.log", maxBytes=1_000_000, backupCount=3, encoding="utf-8")])
+    minutes, channel = settings()
+    if action == "bind":
+        http_inventory.bind_monitor()
+        LOG.info("已验证场次查询，本人会话已加密保存。")
+        return 0
+    if action in ("run", "once"):
+        if channel == "bark":
+            bark_key()
+        elif channel == "ntfy":
+            ntfy_topic()
+    if action == "test-notify":
+        notify(channel, "翔安羽毛球 · 通知测试", "测试消息。正式提醒会列出日期、时段和场号。")
+        LOG.info("%s 已受理测试通知", channel)
+        return 0
+    with single_monitor():
+        if action == "build":
+            LOG.info("Windows 读取器已编译：%s", build_reader())
+            return 0
+        reader = args.backend
+        if reader == "desktop":
+            reader = build_reader()
+            LOG.info("请在 5 秒内切换到厦大体育。其他应用在前台时，监控会跳过该次读取。")
+            clock.sleep(5)
+        else:
+            LOG.info("使用 HTTP 后台查询")
+        if action == "inspect":
+            today = now().date()
+            good = True
+            for day, slots, exc in observations(reader, today):
+                if exc is None:
+                    LOG.info("%s 已读取 110 个目标格；空场 %d\n%s", day, len(slots), message(slots, slots)[1])
+                else:
+                    good = False
+                    LOG.warning("%s 读取失败：%s", day, exc)
+            return 0 if good else 1
+        db = database(DATA/"state.sqlite3")
+        try:
+            if action == "once":
+                return 0 if poll(db, reader, channel) else 1
+            LOG.info("监控已启动，每 %d 分钟检查两天余量，渠道 %s，Ctrl+C 停止", minutes, channel)
+            due = now()
+            while True:
+                current = now()
+                opening, closing = window(current.date())
+                if current >= due and opening <= current < closing+timedelta(minutes=1):
+                    poll(db, reader, channel, current)
+                    due = next_tick(current, now(), minutes)
+                elif current >= due:
+                    due = opening if current < opening else opening+timedelta(days=1)
+                clock.sleep(max(0.1,min(30,(due-now()).total_seconds())))
+        finally:
+            db.close()
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        pass
+    except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        LOG.error("%s", error)
+        sys.exit(1)

@@ -1,0 +1,11 @@
+[project]
+name = "auto-check-badminton"
+version = "0.1.0"
+description = "厦门大学翔安校区羽毛球空场提醒"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "python-dotenv>=1,<2",
+]
+
+[dependency-groups]
+binding = ["pywinauto==0.6.9; sys_platform == 'win32'", "pillow==13.0.0; sys_platform == 'win32'"]
