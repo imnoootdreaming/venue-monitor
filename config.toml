@@ -1,4 +1,4 @@
 # 北京时间，每天 09:00 至 19:00。完整时段覆盖 10:00–21:00。
-interval_minutes = 1
+interval_minutes = 60
 # .env 的 NOTIFY_CHANNEL 优先。可选 bark、ntfy、desktop、serverchan、wecom。
 channel = "bark"
