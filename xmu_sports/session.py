@@ -19,7 +19,7 @@ class DataBlob(ctypes.Structure):
     _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_ubyte))]
 
 
-def _dpapi(data: bytes, *, decrypt: bool) -> bytes:
+def protect_local_data(data: bytes, *, decrypt: bool) -> bytes:
     if os.name != "nt":
         raise ProbeError("本机会话保存功能需要 Windows。")
     if not data:
@@ -51,7 +51,7 @@ def _dpapi(data: bytes, *, decrypt: bool) -> bytes:
 
 def save_session(payload: dict, path: Path) -> None:
     raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    encrypted = MAGIC + _dpapi(raw, decrypt=False)
+    encrypted = MAGIC + protect_local_data(raw, decrypt=False)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + ".tmp")
     temporary.write_bytes(encrypted)
@@ -63,7 +63,7 @@ def load_session(path: Path) -> dict:
         data = path.read_bytes()
         if not data.startswith(MAGIC):
             raise ProbeError("会话文件格式不正确。")
-        result = json.loads(_dpapi(data[len(MAGIC):], decrypt=True).decode("utf-8"))
+        result = json.loads(protect_local_data(data[len(MAGIC):], decrypt=True).decode("utf-8"))
         if not isinstance(result, dict) or result.get("origin") != ORIGIN:
             raise ProbeError("会话文件不属于当前体育预约服务。")
         if not isinstance(result.get("cookie"), str) or not result["cookie"]:

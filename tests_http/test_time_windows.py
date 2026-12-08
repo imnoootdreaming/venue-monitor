@@ -7,6 +7,22 @@ import monitor
 
 
 class TimeWindowTests(unittest.TestCase):
+    def test_card_preserves_availability_after_notification(self):
+        at = datetime(2026, 12, 8, 12, tzinfo=monitor.CST)
+        day = at.date()
+        slots = {(str(day), start, end, court): "0" for start, end, court in [
+            ("10:00", "11:00", "01"), ("18:00", "19:00", "05"), ("18:00", "19:00", "02")]}
+        rows = [("badminton", day, slots, None),
+                ("badminton", day+timedelta(days=1), None, ValueError("offline"))]
+        with closing(monitor.database(":memory:")) as db, patch.object(monitor, "selected_observations", return_value=rows):
+            for expected in ({"desktop": [1, 0]}, {}):
+                snapshot = {}
+                monitor.poll(db, "http", "desktop", at, send=lambda *args: None, summary=snapshot)
+                self.assertEqual(snapshot["deliveries"], expected)
+                days = snapshot["sports"]["badminton"]
+                self.assertEqual(days[str(day)]["slots"], ["18:00–19:00 · 02、05 号场"])
+                self.assertEqual(days[str(day+timedelta(days=1))]["error"], "查询失败")
+
     def test_empty_and_invalid_configuration(self):
         self.assertEqual(monitor.time_settings({}, "思明"), ((time(9), time(19)), {}))
         cfg = dict(monitor_start="", monitor_end="", slot_windows={"gym": [], "badminton": []})

@@ -22,11 +22,14 @@ import sqlite3
 import subprocess
 import time as clock
 import tomllib
+import tempfile
 import urllib.parse
 import urllib.request
 import urllib.error
 import http_inventory
 from http_inventory import LoginRequired
+from xmu_sports.session import protect_local_data
+from xmu_sports.service import ProbeError
 
 try:
     from dotenv import dotenv_values
@@ -42,12 +45,37 @@ CST = timezone(timedelta(hours=8))
 VENUE = "翔安校区羽毛球场"
 LOG = logging.getLogger("monitor")
 
+CREDENTIAL_FIELDS = {"desktop": (), "bark": ("BARK_DEVICE_KEY",), "ntfy": ("NTFY_TOPIC", "NTFY_TOKEN"),
+                     "serverchan": ("SERVERCHAN_SENDKEY",), "wecom": ("WECOM_WEBHOOK",)}
+
+
+def desktop_notice_profile(preferences):
+    path = Path(preferences).with_name("desktop-notifications.dpapi")
+    if path.exists():
+        return json.loads(protect_local_data(path.read_bytes(), decrypt=True))
+
+
+def save_notice_profile(preferences, profile):
+    path = Path(preferences).with_name("desktop-notifications.dpapi")
+    try:
+        encrypted = protect_local_data(json.dumps(profile).encode(), decrypt=False)
+    except ProbeError as exc:
+        raise OSError("Windows 未能加密通知配置，请重试。") from exc
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+        temp = Path(out.name)
+    try:
+        temp.write_bytes(encrypted)
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
+
 
 def now():
     return datetime.now(CST)
 
 
-def settings():
+def settings(preferences=None):
     local = dotenv_values(ROOT / ".env", encoding="utf-8-sig", interpolate=False)
     for key in ("NOTIFY_CHANNEL", "BARK_DEVICE_KEY", "NTFY_TOPIC", "NTFY_TOKEN",
                 "SERVERCHAN_SENDKEY", "WECOM_WEBHOOK"):
@@ -55,10 +83,22 @@ def settings():
             os.environ[key] = local[key]
     with (ROOT / "config.toml").open("rb") as f:
         cfg = tomllib.load(f)
+    desktop_only = False
+    if preferences is not None:
+        overrides = json.loads(Path(preferences).read_text(encoding="utf-8"))
+        for key in ("campus", "sports", "interval_minutes", "monitor_start", "monitor_end", "slot_windows"):
+            if key in overrides:
+                cfg[key] = overrides[key]
+        desktop_only = overrides.get("desktop_only") is True
     n = cfg["interval_minutes"]
     if type(n) is not int or not 1 <= n <= 600:
         raise ValueError("interval_minutes 应为 1–600 的整数")
-    channel = os.getenv("NOTIFY_CHANNEL") or cfg["channel"]
+    channel = "desktop" if desktop_only else os.getenv("NOTIFY_CHANNEL") or cfg["channel"]
+    if preferences is not None and (profile := desktop_notice_profile(preferences)):
+        channel = profile["channel"]
+        cfg["desktop_notifications"] = profile["desktop"]
+        for key in CREDENTIAL_FIELDS[channel]:
+            os.environ[key] = profile["credentials"].get(key, "")
     if channel not in ("bark", "ntfy", "desktop", "serverchan", "wecom"):
         raise ValueError("未知通知渠道")
     campus = cfg.get("campus", "翔安")
@@ -198,21 +238,24 @@ def message(slots, prices=None, sport="badminton", campus="翔安"):
     return f"{title} · 新发现 {len(slots)} 个空场时段", "\n".join(lines)
 
 
-def bark_key():
-    key = os.getenv("BARK_DEVICE_KEY", "").strip()
-    if not re.fullmatch(r"[A-Za-z0-9_-]+", key):
-        raise ValueError("请在本机设置 BARK_DEVICE_KEY，只填 api.day.app 推送地址中的设备密钥")
-    return key
+def validate_credentials(channel, credentials):
+    rules = {
+        "bark": ("BARK_DEVICE_KEY", r"[A-Za-z0-9_-]+", "请填写 Bark 设备密钥，只填密钥部分。"),
+        "ntfy": ("NTFY_TOPIC", r"[A-Za-z0-9_-]{1,64}", "主题名须为 1–64 位字母、数字、下划线或短横线。"),
+        "serverchan": ("SERVERCHAN_SENDKEY", r"SCT[A-Za-z0-9]+", "请填写以 SCT 开头的 Server 酱 SendKey。"),
+        "wecom": ("WECOM_WEBHOOK", r"https://qyapi\.weixin\.qq\.com/cgi-bin/webhook/send\?key=[A-Za-z0-9-]+",
+                  "请填写企业微信群机器人的完整 Webhook URL。")}
+    if channel in rules:
+        key, pattern, message = rules[channel]
+        if not re.fullmatch(pattern, credentials.get(key, "").strip()):
+            raise ValueError(message)
+    if channel == "ntfy" and re.search(r"[^!-~]", credentials.get("NTFY_TOKEN", "")):
+        raise ValueError("令牌包含空格或无效字符，请重新复制。")
 
 
-def ntfy_topic():
-    topic = os.getenv("NTFY_TOPIC", "").strip()
-    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", topic):
-        raise ValueError("请在 .env 设置 NTFY_TOPIC，使用 1–64 位字母、数字、下划线或短横线")
-    return topic
-
-
-def notify(channel, title, body, *, group=VENUE):
+def notify(channel, title, body, *, group=VENUE, credentials=None):
+    credentials = os.environ if credentials is None else credentials
+    validate_credentials(channel, credentials)
     if channel == "desktop":
         env = {**os.environ, "BADMINTON_NOTICE_TITLE": title, "BADMINTON_NOTICE_BODY": body}
         powershell = Path(os.environ["WINDIR"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
@@ -228,36 +271,32 @@ def notify(channel, title, body, *, group=VENUE):
     expected_code = 0
     if channel == "ntfy":
         url = "https://ntfy.sh/"
-        topic = ntfy_topic()
+        topic = credentials["NTFY_TOPIC"].strip()
         payload = json.dumps({"topic": topic, "title": title, "message": body},
                              ensure_ascii=False).encode("utf-8")
         headers = {"Content-Type": "application/json"}
     elif channel == "bark":
         url = "https://api.day.app/push"
-        payload = json.dumps({"device_key": bark_key(), "title": title, "body": body,
+        payload = json.dumps({"device_key": credentials["BARK_DEVICE_KEY"].strip(), "title": title, "body": body,
                               "group": group}, ensure_ascii=False).encode("utf-8")
         headers = {"Content-Type": "application/json; charset=utf-8"}
         result_key = "code"
         expected_code = 200
     elif channel == "serverchan":
-        key = os.getenv("SERVERCHAN_SENDKEY", "")
-        if not re.fullmatch(r"SCT[A-Za-z0-9]+", key):
-            raise ValueError("请在本机设置 Server 酱 Turbo 的 SERVERCHAN_SENDKEY")
+        key = credentials["SERVERCHAN_SENDKEY"].strip()
         url = f"https://sctapi.ftqq.com/{key}.send"
         payload = urllib.parse.urlencode({"title": title, "desp": body.replace("\n","\n\n")}).encode()
         headers = {"Content-Type": "application/x-www-form-urlencoded"}
         result_key = "code"
     else:
-        url = os.getenv("WECOM_WEBHOOK", "")
-        if not re.fullmatch(r"https://qyapi\.weixin\.qq\.com/cgi-bin/webhook/send\?key=[A-Za-z0-9-]+", url):
-            raise ValueError("请在本机设置有效的 WECOM_WEBHOOK")
+        url = credentials["WECOM_WEBHOOK"].strip()
         payload = json.dumps({"msgtype":"text", "text":{"content":title+"\n"+body}}, ensure_ascii=False).encode()
         headers = {"Content-Type": "application/json"}
         result_key = "errcode"
     try:
         request = urllib.request.Request(url, payload, headers)
-        if channel == "ntfy" and os.getenv("NTFY_TOKEN"):
-            request.add_unredirected_header("Authorization", "Bearer " + os.environ["NTFY_TOKEN"])
+        if channel == "ntfy" and credentials.get("NTFY_TOKEN"):
+            request.add_unredirected_header("Authorization", "Bearer " + credentials["NTFY_TOKEN"])
         with urllib.request.urlopen(request, timeout=12) as response:
             reply = json.load(response)
         if channel == "ntfy":
@@ -322,7 +361,13 @@ def selected_observations(sports, reader, today, read=None, campus="翔安"):
             yield sport, day, slots, error
 
 
-def poll(db, reader, channels, at=None, read=None, send=None, *, databases=None, campus="翔安", slot_windows=None):
+def send_test_notification(names, channels, credentials=None):
+    notice = (f"{names} · 通知测试", "正式提醒会列出可预约的日期和时段。")
+    return dict(deliver(dict.fromkeys(channels, notice), partial(notify, group=names, credentials=credentials)))
+
+
+def poll(db, reader, channels, at=None, read=None, send=None, *, databases=None, campus="翔安", slot_windows=None,
+         summary=None):
     if isinstance(channels, str):
         channels = (channels,)
     at = at or now()
@@ -335,9 +380,21 @@ def poll(db, reader, channels, at=None, read=None, send=None, *, databases=None,
     ok = True
     valid_days = 0
     expired = False
+    if summary is not None:
+        summary.update(campus=campus, days=[(at.date()+timedelta(days=i)).isoformat() for i in range(2)],
+                       sports={sport: {} for sport in databases}, deliveries={})
+
+    def track_delivery(channel, success):
+        if summary is not None:
+            counts = summary["deliveries"].setdefault(channel, [0, 0])
+            counts[0 if success else 1] += 1
+
     for sport, day, slots, exc in selected_observations(databases, reader, at.date(), read, campus):
         db = databases[sport]
         venue = http_inventory.VENUES[campus][sport].name
+        if summary is not None and exc is not None:
+            summary["sports"][sport][day.isoformat()] = {
+                "error": "需重新登录" if isinstance(exc, LoginRequired) else "查询失败"}
         if isinstance(exc, LoginRequired):
             if expired:
                 continue
@@ -349,6 +406,7 @@ def poll(db, reader, channels, at=None, read=None, send=None, *, databases=None,
                       if reader == "http" else "请在电脑上登录厦大体育，回到翔安校区羽毛球场详情页。")
             received = {ch for ch, in login_db.execute("SELECT channel FROM login_alert")}
             for channel, success in deliver({ch: notice for ch in channels if ch not in received}, send or partial(notify, group="厦大体育")):
+                track_delivery(channel, success)
                 if success:
                     with login_db:
                         login_db.execute("INSERT INTO login_alert VALUES (?)", (channel,))
@@ -361,7 +419,16 @@ def poll(db, reader, channels, at=None, read=None, send=None, *, databases=None,
         periods = (slot_windows or {}).get(sport)
         fresh = matching_slots(record(db, day, slots, at), periods)
         valid_days += 1
-        LOG.info("%s %s 筛选后可预约 %d，待提醒 %d", venue, day, len(matching_slots(slots, periods)), len(fresh))
+        available = matching_slots(slots, periods)
+        LOG.info("%s %s 筛选后可预约 %d，待提醒 %d", venue, day, len(available), len(fresh))
+        if summary is not None:
+            groups = defaultdict(list)
+            for slot_day, start, end, court in sorted(available):
+                if slot_day == day.isoformat() and datetime.combine(day, time.fromisoformat(end), CST) > at:
+                    groups[f"{start}–{end}"].append(court)
+            summary["sports"][sport][day.isoformat()] = {"slots": [
+                f"{period} · {'、'.join(courts)} 号场" if sport == "badminton" else f"{period} 可预约"
+                for period, courts in groups.items()]}
         if not fresh:
             continue
         LOG.info("%s\n%s", *message(fresh, slots, sport, campus))
@@ -374,6 +441,7 @@ def poll(db, reader, channels, at=None, read=None, send=None, *, databases=None,
         notices = {ch: message(batch, slots, sport, campus) for ch, batch in pending.items() if batch}
         retry = set()
         for channel, success in deliver(notices, send or partial(notify, group=venue)):
+            track_delivery(channel, success)
             if success:
                 with db:
                     db.executemany("INSERT INTO opening_receipts VALUES (?,?,?,?,?)",
@@ -424,6 +492,7 @@ def single_monitor():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["run","once","inspect","test-notify","build","bind"])
+    parser.add_argument("--preferences", type=Path, help="使用桌面窗口保存的个人偏好")
     parser.add_argument("--backend", choices=["http", "desktop"], default="http",
                         help="http 后台查询（默认），desktop 前台读取")
     args = parser.parse_args()
@@ -432,15 +501,14 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                         handlers=[logging.StreamHandler(), RotatingFileHandler(
                             DATA/"monitor.log", maxBytes=1_000_000, backupCount=3, encoding="utf-8")])
-    minutes, channels, sports, campus, hours, slot_windows = settings()
+    minutes, channels, sports, campus, hours, slot_windows = settings(args.preferences)
     names = "、".join(http_inventory.VENUES[campus][s].name for s in sports)
     if action == "bind":
         http_inventory.bind_monitor(sports, campus)
         LOG.info("已验证场次查询，本人会话已加密保存。")
         return 0
     if action == "test-notify":
-        notice = (f"{names} · 通知测试", "正式提醒会列出可预约的日期和时段。")
-        results = dict(deliver(dict.fromkeys(channels, notice), partial(notify, group=names)))
+        results = send_test_notification(names, channels)
         return 0 if all(results.values()) else 1
     with single_monitor():
         if action == "build":
@@ -486,7 +554,12 @@ def main():
                 current = now()
                 opening, closing_time = window(current.date(), hours)
                 if current >= due and opening <= current < closing_time + timedelta(minutes=1):
-                    poll(db, reader, channels, current, databases=databases, campus=campus, slot_windows=slot_windows)
+                    summary = {} if args.preferences else None
+                    poll(db, reader, channels, current, databases=databases, campus=campus, slot_windows=slot_windows,
+                         summary=summary)
+                    if summary is not None:
+                        summary["updated"] = now().strftime("%H:%M:%S")
+                        print("GUI_CHECK " + json.dumps(summary), flush=True)
                     due = next_tick(current, now(), minutes, hours)
                 elif current >= due:
                     due = opening if current < opening else opening+timedelta(days=1)
