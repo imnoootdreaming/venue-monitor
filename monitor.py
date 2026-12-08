@@ -69,7 +69,46 @@ def settings():
             or any(not isinstance(s, str) or s not in http_inventory.VENUES[campus] for s in sports)
             or len(set(sports)) != len(sports)):
         raise ValueError('sports 应为非空列表，可选 "badminton" 和 "gym"，每项只能出现一次')
-    return n, notification_channels(channel, cfg.get("desktop_notifications", True)), tuple(sports), campus
+    hours, windows = time_settings(cfg, campus)
+    return n, notification_channels(channel, cfg.get("desktop_notifications", True)), tuple(sports), campus, hours, windows
+
+
+def clock_value(value, field):
+    if not isinstance(value, str) or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", value):
+        raise ValueError(f"{field} 应使用 24 小时制 HH:MM")
+    return value
+
+
+def time_settings(cfg, campus):
+    hours = []
+    for key, default in (("monitor_start", "09:00"), ("monitor_end", "19:00")):
+        value = cfg.get(key, "")
+        hours.append(time.fromisoformat(clock_value(default if value == "" else value, key)))
+    if hours[0] >= hours[1]:
+        raise ValueError("monitor_start 应早于同一天的 monitor_end")
+    raw = cfg.get("slot_windows", {})
+    if not isinstance(raw, dict) or raw.keys() - http_inventory.VENUES[campus].keys():
+        raise ValueError("slot_windows 应为配置表，支持 badminton 和 gym")
+    windows = {}
+    for sport, periods in raw.items():
+        field = f"slot_windows.{sport}"
+        if not isinstance(periods, list):
+            raise ValueError(f'{field} 应为列表，例如 ["18:00-21:00"]')
+        windows[sport] = []
+        for period in periods:
+            if not isinstance(period, str) or period.count("-") != 1:
+                raise ValueError(f"{field} 应使用 HH:MM-HH:MM")
+            start, end = (clock_value(part, field) for part in period.split("-"))
+            if start >= end:
+                raise ValueError(f"{field} 的开始时间应早于同一天的结束时间")
+            windows[sport].append((start, end))
+    return tuple(hours), windows
+
+
+def matching_slots(slots, periods):
+    if not periods:
+        return slots
+    return [slot for slot in slots if any(start <= slot[1] and slot[2] <= end for start, end in periods)]
 
 
 def notification_channels(primary, desktop_enabled):
@@ -283,7 +322,7 @@ def selected_observations(sports, reader, today, read=None, campus="翔安"):
             yield sport, day, slots, error
 
 
-def poll(db, reader, channels, at=None, read=None, send=None, *, databases=None, campus="翔安"):
+def poll(db, reader, channels, at=None, read=None, send=None, *, databases=None, campus="翔安", slot_windows=None):
     if isinstance(channels, str):
         channels = (channels,)
     at = at or now()
@@ -318,9 +357,11 @@ def poll(db, reader, channels, at=None, read=None, send=None, *, databases=None,
             LOG.warning("%s %s 余量未知：%s", venue, day, exc)
             ok = False
             continue
-        fresh = record(db, day, slots, at)
+        # Reconcile actual availability before applying notification preferences.
+        periods = (slot_windows or {}).get(sport)
+        fresh = matching_slots(record(db, day, slots, at), periods)
         valid_days += 1
-        LOG.info("%s %s 可预约 %d，待提醒 %d", venue, day, len(slots), len(fresh))
+        LOG.info("%s %s 筛选后可预约 %d，待提醒 %d", venue, day, len(matching_slots(slots, periods)), len(fresh))
         if not fresh:
             continue
         LOG.info("%s\n%s", *message(fresh, slots, sport, campus))
@@ -348,12 +389,12 @@ def poll(db, reader, channels, at=None, read=None, send=None, *, databases=None,
     return ok
 
 
-def window(day):
-    return (datetime.combine(day,time(9),CST), datetime.combine(day,time(19),CST))
+def window(day, hours):
+    return tuple(datetime.combine(day, value, CST) for value in hours)
 
 
-def next_tick(started, finished, minutes):
-    opening, closing = window(finished.date())
+def next_tick(started, finished, minutes, hours):
+    opening, closing = window(finished.date(), hours)
     if finished < opening:
         return opening
     if finished >= closing:
@@ -391,7 +432,7 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                         handlers=[logging.StreamHandler(), RotatingFileHandler(
                             DATA/"monitor.log", maxBytes=1_000_000, backupCount=3, encoding="utf-8")])
-    minutes, channels, sports, campus = settings()
+    minutes, channels, sports, campus, hours, slot_windows = settings()
     names = "、".join(http_inventory.VENUES[campus][s].name for s in sports)
     if action == "bind":
         http_inventory.bind_monitor(sports, campus)
@@ -420,7 +461,8 @@ def main():
             for sport, day, slots, exc in selected_observations(sports, reader, today, campus=campus):
                 name = http_inventory.VENUES[campus][sport].name
                 if exc is None:
-                    LOG.info("%s %s 可预约 %d\n%s", name, day, len(slots), message(slots, slots, sport, campus)[1])
+                    selected = matching_slots(slots, slot_windows.get(sport))
+                    LOG.info("%s %s 可预约 %d\n%s", name, day, len(selected), message(selected, slots, sport, campus)[1])
                 else:
                     good = False
                     LOG.warning("%s %s 读取失败：%s", name, day, exc)
@@ -432,15 +474,20 @@ def main():
                 filename = http_inventory.VENUES[campus][sport].state_file
                 databases[sport] = db if filename == "state.sqlite3" else stack.enter_context(closing(database(DATA / filename)))
             if action == "once":
-                return 0 if poll(db, reader, channels, databases=databases, campus=campus) else 1
+                return 0 if poll(db, reader, channels, databases=databases, campus=campus, slot_windows=slot_windows) else 1
             LOG.info("监控已启动，每 %d 分钟检查两天余量，场馆 %s，渠道 %s，Ctrl+C 停止", minutes, names, " + ".join(channels))
+            LOG.info("每日检查时间（北京）%s–%s", *(t.strftime("%H:%M") for t in hours))
+            for sport in sports:
+                periods = slot_windows.get(sport, [])
+                LOG.info("%s 提醒时段：%s", http_inventory.VENUES[campus][sport].name,
+                         "、".join(f"{start}-{end}" for start, end in periods) or "全部")
             due = now()
             while True:
                 current = now()
-                opening, closing = window(current.date())
+                opening, closing = window(current.date(), hours)
                 if current >= due and opening <= current < closing+timedelta(minutes=1):
-                    poll(db, reader, channels, current, databases=databases, campus=campus)
-                    due = next_tick(current, now(), minutes)
+                    poll(db, reader, channels, current, databases=databases, campus=campus, slot_windows=slot_windows)
+                    due = next_tick(current, now(), minutes, hours)
                 elif current >= due:
                     due = opening if current < opening else opening+timedelta(days=1)
                 clock.sleep(max(0.1,min(30,(due-now()).total_seconds())))

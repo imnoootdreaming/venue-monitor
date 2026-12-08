@@ -26,7 +26,7 @@ class CampusTests(unittest.TestCase):
                 for sports in [["badminton"], ["gym"], ["badminton", "gym"]]:
                     with self.subTest(campus=campus, sports=sports):
                         config.write_text(base + f'campus="{campus}"\nsports={json.dumps(sports)}', encoding="utf-8")
-                        _, _, selected, location = monitor.settings()
+                        _, _, selected, location, _, _ = monitor.settings()
                         with patch.object(inventory, "ReadOnlyClient") as client, patch.object(
                                 inventory, "load_monitor_session", return_value={"cookie": "test"}):
                             api = client.return_value
