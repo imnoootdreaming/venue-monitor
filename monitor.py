@@ -484,8 +484,8 @@ def main():
             due = now()
             while True:
                 current = now()
-                opening, closing = window(current.date(), hours)
-                if current >= due and opening <= current < closing+timedelta(minutes=1):
+                opening, closing_time = window(current.date(), hours)
+                if current >= due and opening <= current < closing_time + timedelta(minutes=1):
                     poll(db, reader, channels, current, databases=databases, campus=campus, slot_windows=slot_windows)
                     due = next_tick(current, now(), minutes, hours)
                 elif current >= due:
