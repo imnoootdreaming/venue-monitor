@@ -68,7 +68,7 @@ class GymTests(unittest.TestCase):
             calls.append(title)
 
         def poll_with(error):
-            def fetch(sport):
+            def fetch(sport, campus):
                 if sport == "badminton" or isinstance(error, monitor.LoginRequired):
                     raise error
                 return self.data, self.config, [67]

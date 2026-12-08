@@ -4,7 +4,12 @@
 
 程序每天北京时间 09:00–19:00 默认每分钟检查今天和明天的余量。羽毛球提醒列出时段、场号和价格。健身房按时段提醒，满额后再次出现名额会重新通知。
 
-在 `config.toml` 设置 `sports`，保存后重启监控：
+在 `config.toml` 用 `campus` 选一个校区，用 `sports` 选项目。下例检查思明的羽毛球和健身房。改成 `campus = "翔安"` 即可切回翔安。旧配置没有 `campus` 时默认使用翔安。保存后重启监控。
+
+```toml
+campus = "思明"
+sports = ["badminton", "gym"]
+```
 
 | 订阅项目           | 配置                            |
 | ------------------ | ------------------------------- |
@@ -85,8 +90,8 @@ Android 用户可以在 PowerShell 运行 `[guid]::NewGuid().ToString('N')` 生�
 - **登录过期**：程序会通过所选渠道提醒一次。用原来的 Windows 用户重新登录本人小程序，执行 `.\badminton.cmd bind`，然后用 `inspect` 核对。常驻进程下一轮会重新读取会话。会话使用 Windows DPAPI 保护，通常与当前用户及电脑绑定。[Microsoft DPAPI 文档](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata)
 - **绑定时找不到窗口**：确认使用 Windows 桌面微信，桌面已解锁，并且只打开了一个「厦大体育」小程序窗口。如果绑定能找到窗口却无法进入场馆，可手动进入场馆核对账号权限。
 - **同一空场没有重复通知**：每个渠道单独记录发送结果。同一场次持续空闲时，已受理的渠道跳过，失败的渠道会在下一轮确认仍有空场后重试。场次关闭后重新开放会再次提醒。短于轮询间隔的空场可能错过。
-- **场次显示未知**：按场馆、日期分别处理。返回缺格、日期错配或网络失败时，保留受影响日期的上一次状态。`.runtime/monitor.log` 保存本机日志。羽毛球沿用 `.runtime/state.sqlite3`，健身房使用 `.runtime/gym-state.sqlite3`。
-- **可选的前台对照**：仅订阅羽毛球时可以运行 `.\badminton.cmd inspect --backend desktop`，按提示切回翔安羽毛球详情或未选场次的余量页。健身房使用默认 HTTP 后端。
+- **场次显示未知**：按场馆、日期分别处理。返回缺格、日期错配或网络失败时，保留受影响日期的上一次状态。`.runtime/monitor.log` 保存本机日志。翔安沿用原有去重记录，思明使用独立的 `siming-badminton-state.sqlite3` 和 `siming-gym-state.sqlite3`。
+- **可选的前台对照**：仅订阅翔安羽毛球时可以运行 `.\badminton.cmd inspect --backend desktop`，按提示切回翔安羽毛球详情或未选场次的余量页。其他订阅使用默认 HTTP 后端。
 - **直接使用 uv**：绑定用 `uv run --locked --group binding python monitor.py bind`。其他动作使用 `uv run --locked python monitor.py inspect` 等对应命令。
 
 ## 仓库与个人配置
