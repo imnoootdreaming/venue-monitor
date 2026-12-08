@@ -1,0 +1,207 @@
+{
+  "stadium_name": "翔安校区健身房",
+  "stadium_id": 16,
+  "category_id": 8,
+  "venue_id": "14",
+  "is_can_choose": 1,
+  "isCanAppoint": true,
+  "personal_num": 95,
+  "time_slot_list": [
+    {
+      "date": "2026-12-08",
+      "time_range": "10:30-12:00",
+      "slots": [
+        {
+          "column_id": "67",
+          "area_name": "爱秋体育馆健身房",
+          "status": "locked",
+          "selected": 0,
+          "max_count": 95,
+          "price": 0
+        }
+      ]
+    },
+    {
+      "date": "2026-12-08",
+      "time_range": "12:00-13:30",
+      "slots": [
+        {
+          "column_id": "67",
+          "area_name": "爱秋体育馆健身房",
+          "status": "available",
+          "selected": 95,
+          "max_count": 95,
+          "price": 0
+        }
+      ]
+    },
+    {
+      "date": "2026-12-08",
+      "time_range": "13:30-15:00",
+      "slots": [
+        {
+          "column_id": "67",
+          "area_name": "爱秋体育馆健身房",
+          "status": "locked",
+          "selected": 0,
+          "max_count": 95,
+          "price": 0
+        }
+      ]
+    },
+    {
+      "date": "2026-12-08",
+      "time_range": "15:00-16:30",
+      "slots": [
+        {
+          "column_id": "67",
+          "area_name": "爱秋体育馆健身房",
+          "status": "locked",
+          "selected": 0,
+          "max_count": 95,
+          "price": 0
+        }
+      ]
+    },
+    {
+      "date": "2026-12-08",
+      "time_range": "16:30-18:00",
+      "slots": [
+        {
+          "column_id": "67",
+          "area_name": "爱秋体育馆健身房",
+          "status": "locked",
+          "selected": 0,
+          "max_count": 95,
+          "price": 0
+        }
+      ]
+    },
+    {
+      "date": "2026-12-08",
+      "time_range": "18:00-19:30",
+      "slots": [
+        {
+          "column_id": "67",
+          "area_name": "爱秋体育馆健身房",
+          "status": "locked",
+          "selected": 0,
+          "max_count": 95,
+          "price": 0
+        }
+      ]
+    },
+    {
+      "date": "2026-12-08",
+      "time_range": "19:30-21:00",
+      "slots": [
+        {
+          "column_id": "67",
+          "area_name": "爱秋体育馆健身房",
+          "status": "available",
+          "selected": 95,
+          "max_count": 95,
+          "price": 0
+        }
+      ]
+    },
+    {
+      "date": "2026-12-09",
+      "time_range": "10:30-12:00",
+      "slots": [
+        {
+          "column_id": "67",
+          "area_name": "爱秋体育馆健身房",
+          "status": "available",
+          "selected": 95,
+          "max_count": 95,
+          "price": 0
+        }
+      ]
+    },
+    {
+      "date": "2026-12-09",
+      "time_range": "12:00-13:30",
+      "slots": [
+        {
+          "column_id": "67",
+          "area_name": "爱秋体育馆健身房",
+          "status": "available",
+          "selected": 95,
+          "max_count": 95,
+          "price": 0
+        }
+      ]
+    },
+    {
+      "date": "2026-12-09",
+      "time_range": "13:30-15:00",
+      "slots": [
+        {
+          "column_id": "67",
+          "area_name": "爱秋体育馆健身房",
+          "status": "available",
+          "selected": 95,
+          "max_count": 95,
+          "price": 0
+        }
+      ]
+    },
+    {
+      "date": "2026-12-09",
+      "time_range": "15:00-16:30",
+      "slots": [
+        {
+          "column_id": "67",
+          "area_name": "爱秋体育馆健身房",
+          "status": "available",
+          "selected": 95,
+          "max_count": 95,
+          "price": 0
+        }
+      ]
+    },
+    {
+      "date": "2026-12-09",
+      "time_range": "16:30-18:00",
+      "slots": [
+        {
+          "column_id": "67",
+          "area_name": "爱秋体育馆健身房",
+          "status": "available",
+          "selected": 95,
+          "max_count": 95,
+          "price": 0
+        }
+      ]
+    },
+    {
+      "date": "2026-12-09",
+      "time_range": "18:00-19:30",
+      "slots": [
+        {
+          "column_id": "67",
+          "area_name": "爱秋体育馆健身房",
+          "status": "available",
+          "selected": 95,
+          "max_count": 95,
+          "price": 0
+        }
+      ]
+    },
+    {
+      "date": "2026-12-09",
+      "time_range": "19:30-21:00",
+      "slots": [
+        {
+          "column_id": "67",
+          "area_name": "爱秋体育馆健身房",
+          "status": "available",
+          "selected": 95,
+          "max_count": 95,
+          "price": 0
+        }
+      ]
+    }
+  ]
+}

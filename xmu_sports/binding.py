@@ -82,7 +82,7 @@ class BindingWindow:
         self.invoke(label)
         self.wait(lambda: (self.page() or {}).get("path") == path and ready_label in self.labels())
 
-    def prepare(self):
+    def prepare(self, label="羽毛球", name="翔安校区羽毛球场", stadium=13):
         self.bind()
         # Re-entry only navigates away; it never cancels an existing order.
         # This also recovers from yesterday's unfinished confirmation page.
@@ -95,13 +95,13 @@ class BindingWindow:
             # The invoked control is destroyed during a successful restart.
             pass
         self.wait(lambda: "场馆预约" in {c.element_info.name for c in self.root.descendants()}, timeout=20)
-        self.route("场馆预约", "/bdlp_h5_fitness_test/view/stadium/home.html", "羽毛球")
+        self.route("场馆预约", "/bdlp_h5_fitness_test/view/stadium/home.html", label)
         page = self.page()
         if not page or not page["parameters"].get("uid") or not page["parameters"].get("token"):
             raise RuntimeError("normal_entry_identity_not_available")
         entry_parameters = dict(page["parameters"])
-        self.route("羽毛球", "/bdlp_h5_fitness_test/view/stadium/type-list.html", "翔安校区羽毛球场")
-        self.route("翔安校区羽毛球场", "/bdlp_h5_fitness_test/view/stadium/detail.html", "翔安校区羽毛球场")
-        if (self.page() or {}).get("parameters", {}).get("id") != "13":
+        self.route(label, "/bdlp_h5_fitness_test/view/stadium/type-list.html", name)
+        self.route(name, "/bdlp_h5_fitness_test/view/stadium/detail.html", name)
+        if (self.page() or {}).get("parameters", {}).get("id") != str(stadium):
             raise RuntimeError("wrong_stadium")
         return entry_parameters

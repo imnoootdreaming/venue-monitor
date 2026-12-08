@@ -1,4 +1,4 @@
-"""翔安羽毛球空场提醒。Python 3.12，Windows 桌面。"""
+"""翔安羽毛球与健身房预约余量提醒。"""
 import sys
 
 # An existing Conda shell may have an older Python than the project runtime.
@@ -9,7 +9,8 @@ if __name__ == "__main__" and sys.version_info[:2] != (3, 12):
 import argparse
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import contextmanager
+from contextlib import closing, contextmanager, ExitStack
+from functools import partial
 from datetime import date, datetime, time, timedelta, timezone
 import json
 import logging
@@ -60,7 +61,12 @@ def settings():
     channel = os.getenv("NOTIFY_CHANNEL") or cfg["channel"]
     if channel not in ("bark", "ntfy", "desktop", "serverchan", "wecom"):
         raise ValueError("未知通知渠道")
-    return n, notification_channels(channel, cfg.get("desktop_notifications", True))
+    sports = cfg.get("sports", ["badminton"])
+    if (not isinstance(sports, list) or not sports
+            or any(not isinstance(s, str) or s not in http_inventory.VENUES for s in sports)
+            or len(set(sports)) != len(sports)):
+        raise ValueError('sports 应为非空列表，可选 "badminton" 和 "gym"，每项只能出现一次')
+    return n, notification_channels(channel, cfg.get("desktop_notifications", True)), tuple(sports)
 
 
 def notification_channels(primary, desktop_enabled):
@@ -132,7 +138,7 @@ def record(db, day, slots, at):
         "SELECT day,start,end,court FROM openings WHERE day=? AND pending=1", (day.isoformat(),)))
 
 
-def message(slots, prices=None):
+def message(slots, prices=None, sport="badminton"):
     grouped = defaultdict(list)
     for day, start, end, court in sorted(slots):
         price = prices.get((day, start, end, court)) if isinstance(prices, dict) else None
@@ -141,7 +147,10 @@ def message(slots, prices=None):
     for (day, start, end, price), courts in grouped.items():
         weekday = "一二三四五六日"[date.fromisoformat(day).weekday()]
         fee = f"　¥{price}" if price is not None else ""
-        lines.append(f"{day} 周{weekday} {start}–{end}　{'、'.join(courts)} 号场{fee}")
+        location = "" if sport == "gym" else f"　{'、'.join(courts)} 号场"
+        lines.append(f"{day} 周{weekday} {start}–{end}{location}{fee}")
+    if sport == "gym":
+        return f"翔安健身房 · 新增 {len(slots)} 个可预约时段", "\n".join(lines)
     return f"翔安羽毛球 · 新发现 {len(slots)} 个空场时段", "\n".join(lines)
 
 
@@ -159,7 +168,7 @@ def ntfy_topic():
     return topic
 
 
-def notify(channel, title, body):
+def notify(channel, title, body, *, group=VENUE):
     if channel == "desktop":
         env = {**os.environ, "BADMINTON_NOTICE_TITLE": title, "BADMINTON_NOTICE_BODY": body}
         powershell = Path(os.environ["WINDIR"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
@@ -182,7 +191,7 @@ def notify(channel, title, body):
     elif channel == "bark":
         url = "https://api.day.app/push"
         payload = json.dumps({"device_key": bark_key(), "title": title, "body": body,
-                              "group": VENUE}, ensure_ascii=False).encode("utf-8")
+                              "group": group}, ensure_ascii=False).encode("utf-8")
         headers = {"Content-Type": "application/json; charset=utf-8"}
         result_key = "code"
         expected_code = 200
@@ -242,11 +251,11 @@ def deliver(notices, send):
                 yield channel, True
 
 
-def observations(reader, today, read=None):
+def observations(reader, today, read=None, sport="badminton"):
     days = (today, today + timedelta(days=1))
     if reader == "http":
         try:
-            data, config, areas = http_inventory.fetch_inventory()
+            data, config, areas = http_inventory.fetch_inventory(sport)
         except READ_ERRORS as error:
             for day in days:
                 yield day, None, error
@@ -254,7 +263,7 @@ def observations(reader, today, read=None):
     for day in days:
         try:
             if reader == "http":
-                slots = http_inventory.slots_for_day(data, config, day, areas)
+                slots = http_inventory.slots_for_day(data, config, day, areas, sport)
             else:
                 slots = (read or read_day)(reader, day)
         except READ_ERRORS as error:
@@ -263,45 +272,62 @@ def observations(reader, today, read=None):
             yield day, slots, None
 
 
-def poll(db, reader, channels, at=None, read=None, send=notify):
+def selected_observations(sports, reader, today, read=None):
+    for sport in sports:
+        for day, slots, error in observations(reader, today, read, sport):
+            yield sport, day, slots, error
+
+
+def poll(db, reader, channels, at=None, read=None, send=None, *, databases=None):
     if isinstance(channels, str):
         channels = (channels,)
     at = at or now()
-    with db:
-        db.execute("DELETE FROM openings WHERE day < ?", (at.date().isoformat(),))
+    login_db = db
+    if databases is None:
+        databases = {"badminton": db}
+    for state in databases.values():
+        with state:
+            state.execute("DELETE FROM openings WHERE day < ?", (at.date().isoformat(),))
     ok = True
     valid_days = 0
-    for day, slots, exc in observations(reader, at.date(), read):
+    expired = False
+    for sport, day, slots, exc in selected_observations(databases, reader, at.date(), read):
+        db = databases[sport]
+        venue = http_inventory.VENUES[sport][1]
         if isinstance(exc, LoginRequired):
+            if expired:
+                continue
+            expired = True
+            ok = False
             LOG.warning("%s，余量未知", exc)
-            notice = ("翔安羽毛球 · 需要重新登录",
+            notice = ("厦大体育 · 需要重新登录",
                       "请在电脑上登录厦大体育，在项目目录运行 uv run --locked --group binding python monitor.py bind。程序将在下一轮继续检查。"
                       if reader == "http" else "请在电脑上登录厦大体育，回到翔安校区羽毛球场详情页。")
-            received = {ch for ch, in db.execute("SELECT channel FROM login_alert")}
-            for channel, success in deliver({ch: notice for ch in channels if ch not in received}, send):
+            received = {ch for ch, in login_db.execute("SELECT channel FROM login_alert")}
+            for channel, success in deliver({ch: notice for ch in channels if ch not in received}, send or partial(notify, group="厦大体育")):
                 if success:
-                    with db:
-                        db.execute("INSERT INTO login_alert VALUES (?)", (channel,))
-            return False
+                    with login_db:
+                        login_db.execute("INSERT INTO login_alert VALUES (?)", (channel,))
+            continue
         if exc is not None:
-            LOG.warning("%s 余量未知：%s", day, exc)
+            LOG.warning("%s %s 余量未知：%s", venue, day, exc)
             ok = False
             continue
         fresh = record(db, day, slots, at)
         valid_days += 1
-        LOG.info("%s 已读取 110 个目标格，可预约 %d 格，待提醒 %d 格", day, len(slots), len(fresh))
+        LOG.info("%s %s 可预约 %d，待提醒 %d", venue, day, len(slots), len(fresh))
         if not fresh:
             continue
-        LOG.info("%s\n%s", *message(fresh, slots))
+        LOG.info("%s\n%s", *message(fresh, slots, sport))
         received = defaultdict(set)
         for day_key, start, end, court, channel in db.execute(
                 "SELECT day,start,end,court,channel FROM opening_receipts WHERE day=?", (day.isoformat(),)):
             received[channel].add((day_key, start, end, court))
         fresh = set(fresh)
         pending = {ch: fresh - received[ch] for ch in channels}
-        notices = {ch: message(batch, slots) for ch, batch in pending.items() if batch}
+        notices = {ch: message(batch, slots, sport) for ch, batch in pending.items() if batch}
         retry = set()
-        for channel, success in deliver(notices, send):
+        for channel, success in deliver(notices, send or partial(notify, group=venue)):
             if success:
                 with db:
                     db.executemany("INSERT INTO opening_receipts VALUES (?,?,?,?,?)",
@@ -311,9 +337,9 @@ def poll(db, reader, channels, at=None, read=None, send=notify):
                 ok = False
         with db:
             db.executemany("UPDATE openings SET pending=0 WHERE day=? AND start=? AND end=? AND court=?", fresh - retry)
-    if valid_days == 2:
-        with db:
-            db.execute("DELETE FROM login_alert")
+    if valid_days == 2 * len(databases):
+        with login_db:
+            login_db.execute("DELETE FROM login_alert")
     return ok
 
 
@@ -360,14 +386,15 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                         handlers=[logging.StreamHandler(), RotatingFileHandler(
                             DATA/"monitor.log", maxBytes=1_000_000, backupCount=3, encoding="utf-8")])
-    minutes, channels = settings()
+    minutes, channels, sports = settings()
+    names = "、".join(http_inventory.VENUES[s][1] for s in sports)
     if action == "bind":
-        http_inventory.bind_monitor()
+        http_inventory.bind_monitor(sports)
         LOG.info("已验证场次查询，本人会话已加密保存。")
         return 0
     if action == "test-notify":
-        notice = ("翔安羽毛球 · 通知测试", "测试消息。正式提醒会列出日期、时段和场号。")
-        results = dict(deliver(dict.fromkeys(channels, notice), notify))
+        notice = (f"{names} · 通知测试", "正式提醒会列出可预约的日期和时段。")
+        results = dict(deliver(dict.fromkeys(channels, notice), partial(notify, group=names)))
         return 0 if all(results.values()) else 1
     with single_monitor():
         if action == "build":
@@ -375,6 +402,8 @@ def main():
             return 0
         reader = args.backend
         if reader == "desktop":
+            if "gym" in sports:
+                raise ValueError("健身房请使用默认 HTTP 后端。桌面读取器仅支持羽毛球。")
             reader = build_reader()
             LOG.info("请在 5 秒内切换到厦大体育。其他应用在前台时，监控会跳过该次读取。")
             clock.sleep(5)
@@ -383,30 +412,31 @@ def main():
         if action == "inspect":
             today = now().date()
             good = True
-            for day, slots, exc in observations(reader, today):
+            for sport, day, slots, exc in selected_observations(sports, reader, today):
+                name = http_inventory.VENUES[sport][1]
                 if exc is None:
-                    LOG.info("%s 已读取 110 个目标格；空场 %d\n%s", day, len(slots), message(slots, slots)[1])
+                    LOG.info("%s %s 可预约 %d\n%s", name, day, len(slots), message(slots, slots, sport)[1])
                 else:
                     good = False
-                    LOG.warning("%s 读取失败：%s", day, exc)
+                    LOG.warning("%s %s 读取失败：%s", name, day, exc)
             return 0 if good else 1
-        db = database(DATA/"state.sqlite3")
-        try:
+        with ExitStack() as stack:
+            db = stack.enter_context(closing(database(DATA/"state.sqlite3")))
+            databases = {s: db if s == "badminton" else
+                         stack.enter_context(closing(database(DATA/"gym-state.sqlite3"))) for s in sports}
             if action == "once":
-                return 0 if poll(db, reader, channels) else 1
-            LOG.info("监控已启动，每 %d 分钟检查两天余量，渠道 %s，Ctrl+C 停止", minutes, " + ".join(channels))
+                return 0 if poll(db, reader, channels, databases=databases) else 1
+            LOG.info("监控已启动，每 %d 分钟检查两天余量，场馆 %s，渠道 %s，Ctrl+C 停止", minutes, names, " + ".join(channels))
             due = now()
             while True:
                 current = now()
                 opening, closing = window(current.date())
                 if current >= due and opening <= current < closing+timedelta(minutes=1):
-                    poll(db, reader, channels, current)
+                    poll(db, reader, channels, current, databases=databases)
                     due = next_tick(current, now(), minutes)
                 elif current >= due:
                     due = opening if current < opening else opening+timedelta(days=1)
                 clock.sleep(max(0.1,min(30,(due-now()).total_seconds())))
-        finally:
-            db.close()
 
 
 if __name__ == "__main__":
