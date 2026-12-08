@@ -29,17 +29,58 @@ FROST, FROST_HOVER = "#eff4f9", "#dbe9fa"
 FONT = "微软雅黑"
 
 
-def choice_indicator(root, checked):
+def choice_indicator(root, sport, checked):
     # Draw above display resolution so the small outlines stay smooth.
-    image = Image.new("RGBA", (92, 96))
+    image = Image.new("RGBA", (224, 96))
     pen = ImageDraw.Draw(image)
     pen.rounded_rectangle((4, 18, 64, 78), radius=14, fill=BLUE if checked else WHITE,
                           outline=BLUE if checked else "#a7afbd", width=5)
     if checked:
         pen.line([(17, 48), (29, 59), (51, 34)], fill=WHITE, width=7, joint="curve")
+    if sport == "badminton":
+        edge, fill = "#276b65", "#b9f0df"
+        for tip in [(143, 8), (162, 17), (177, 31)]:
+            x, y = tip
+            pen.polygon([(133, 67), (x-6, y+4), (x, y-2), (x+7, y), (x+10, y+8),
+                         (145, 73)], fill=fill, outline=edge, width=4)
+        pen.ellipse((119, 58, 149, 86), fill=fill, outline=edge, width=5)
+        pen.line((128, 57, 151, 71), fill=edge, width=5)
+    elif sport == "gym":
+        edge, fill = "#494987", "#a5aff9"
+        pen.rounded_rectangle((110, 42, 203, 54), radius=5, fill=fill, outline=edge, width=4)
+        for x, y, bottom in [(115, 28, 68), (127, 16, 80), (174, 16, 80), (186, 28, 68)]:
+            pen.rounded_rectangle((x, y, x+13, bottom), radius=5, fill=fill, outline=edge, width=4)
     scale = root.winfo_fpixels("1i") / 96
+    if sport is None:
+        image = image.crop((0, 0, 92, 96))
+    elif checked is None:
+        image = image.crop((105, 0, 209, 96))
     size = (round(image.width * scale / 4), round(image.height * scale / 4))
     return ImageTk.PhotoImage(image.resize(size, Image.Resampling.LANCZOS), master=root)
+
+
+def reminder_icons(root):
+    images = {}
+    side = round(root.winfo_fpixels("1i") * 18 / 96)
+    for key in ("clock", "repeat", "bell"):
+        image = Image.new("RGBA", (80, 80))
+        pen = ImageDraw.Draw(image)
+        if key == "clock":
+            pen.ellipse((8, 8, 72, 72), outline=INK, width=5)
+            pen.line([(39, 20), (39, 40), (53, 48)], fill=INK, width=5)
+        elif key == "repeat":
+            pen.arc((9, 10, 70, 70), 196, 332, fill=INK, width=5)
+            pen.line([(68, 14), (68, 29), (53, 29)], fill=INK, width=5)
+            pen.arc((9, 10, 70, 70), 16, 152, fill=INK, width=5)
+            pen.line([(12, 66), (12, 51), (27, 51)], fill=INK, width=5)
+        else:
+            pen.ellipse((36, 6, 44, 14), fill=INK)
+            pen.arc((18, 12, 62, 53), 180, 360, fill=INK, width=5)
+            pen.line([(20, 32), (19, 49), (12, 59), (12, 61), (68, 61),
+                      (68, 59), (61, 49), (60, 32)], fill=INK, width=5, joint="curve")
+            pen.arc((31, 56, 49, 74), 0, 180, fill=INK, width=5)
+        images[key] = ImageTk.PhotoImage(image.resize((side, side), Image.Resampling.LANCZOS), master=root)
+    return images
 
 
 def save_json(path, values):
@@ -158,7 +199,10 @@ class App:
         root.bind("<ButtonPress-1>", self.outside, add="+")
         root.bind("<Escape>", lambda _: self.dismiss(), add="+")
         self.sports = {s: tk.BooleanVar(value=s in sports) for s in VENUES[campus]}
-        self.indicators = [choice_indicator(root, checked) for checked in (False, True)]
+        self.reminders = reminder_icons(root)
+        self.indicators = {s: [choice_indicator(root, s, state) for state in (False, True)]
+                           for s in (*self.sports, None)}
+        self.result_icons = {s: choice_indicator(root, s, None) for s in self.sports}
         self.selections = saved.get("campus_selections", {})
         self.selections[campus] = {}
         for sport, venue in VENUES[campus].items():
@@ -380,7 +424,7 @@ class App:
                 tk.Frame(group, bg="#eceef3", height=1).pack(fill="x")
             row = tk.Frame(group, bg=WHITE)
             row.pack(fill="x")
-            off, on = self.indicators
+            off, on = self.indicators[s]
             tk.Checkbutton(row, text=venue.label, variable=self.sports[s], bg=WHITE, activebackground=WHITE,
                            indicatoron=False, image=off, selectimage=on, compound="left", selectcolor=WHITE,
                            relief="flat", offrelief="flat", overrelief="flat", bd=0, padx=3, pady=2,
@@ -396,6 +440,7 @@ class App:
                 tk.Frame(group, bg="#eceef3", height=1).pack(fill="x")
             row = tk.Frame(group, bg=WHITE)
             row.pack(fill="x")
+            tk.Label(row, image=self.reminders[icon], bg=WHITE).pack(side="left", padx=(3, 10))
             label(row, name).pack(side="left")
             self.anchors[icon] = button(row, val + "   ▾", lambda key=icon: self.options(key))
             self.anchors[icon].pack(side="right")
@@ -424,23 +469,8 @@ class App:
         return summary + "   ▾"
 
     def open_results(self):
-        area = tk.Frame(self.body, bg=WHITE)
-        area.pack(fill="both", expand=True, pady=(3, 0))
-        canvas = tk.Canvas(area, bg=WHITE, highlightthickness=0, height=170)
-        scroll = ttk.Scrollbar(area, command=canvas.yview)
-        canvas.pack(side="left", fill="both", expand=True)
-        def scroll_range(first, last):
-            scroll.set(first, last)
-            if float(first) > 0 or float(last) < 1:
-                scroll.pack(side="right", fill="y")
-            else:
-                scroll.pack_forget()
-        canvas.configure(yscrollcommand=scroll_range)
-        self.results = tk.Frame(canvas, bg=WHITE, padx=13, pady=9)
-        window = canvas.create_window(0, 0, anchor="nw", window=self.results)
-        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(window, width=e.width))
-        self.results.bind("<Configure>", lambda _: canvas.configure(scrollregion=canvas.bbox("all")))
-        self.result_canvas = canvas
+        self.results = tk.Frame(self.body, bg=WHITE, padx=13, pady=9)
+        self.results.pack(fill="x", pady=(3, 0))
         self.render_results()
 
     def render_results(self):
@@ -454,7 +484,7 @@ class App:
         if not data:
             label(card, "等待首次检查", 10, MUTED).pack(anchor="w", pady=4)
             return
-        label(header, data["updated"] + " 更新", 10, MUTED).pack(side="right")
+        label(header, data["updated"][:5] + " 更新", 10, MUTED).pack(side="right")
         label(card, data["campus"] + "校区 · 仅显示你选中的时段", 10, MUTED).pack(anchor="w")
         table = tk.Frame(card, bg=WHITE)
         table.pack(fill="x", pady=(7, 0))
@@ -466,7 +496,8 @@ class App:
         for idx, (sport, observations) in enumerate(data["sports"].items()):
             row = idx*2+2
             tk.Frame(table, bg="#e5eaf0", height=1).grid(row=row-1, columnspan=3, sticky="ew", pady=4)
-            label(table, VENUES[data["campus"]][sport].label, padx=4).grid(row=row, column=0, sticky="nw", padx=(0, 14))
+            label(table, VENUES[data["campus"]][sport].label, image=self.result_icons[sport],
+                  compound="left", padx=4).grid(row=row, column=0, sticky="nw", padx=(0, 14))
             for col, day in enumerate(data["days"], 1):
                 record = observations.get(day, {"error": "尚未返回"})
                 choices = record.get("slots", [])
@@ -496,15 +527,6 @@ class App:
                 notes.append(self.channel_names[channel] + " " + state)
             tk.Frame(card, bg="#e5eaf0", height=1).pack(fill="x", pady=5)
             label(card, "本轮提醒   " + "  ·  ".join(notes), 9, MUTED).pack(anchor="w")
-
-        def wheel(event):
-            if self.result_canvas.yview() != (0., 1.):
-                self.result_canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
-        def bind_wheel(widget):
-            widget.bind("<MouseWheel>", wheel)
-            for child in widget.winfo_children():
-                bind_wheel(child)
-        bind_wheel(card)
 
     def paint_campus(self, position):
         self.position = position
@@ -611,7 +633,7 @@ class App:
 
         for p in sorted(venue.hours):
             v = choices[p] = tk.BooleanVar(value=p in self.slots(sport))
-            off, on = self.indicators
+            off, on = self.indicators[None]
             check = tk.Checkbutton(rows, text=p, variable=v, image=off, selectimage=on,
                                    indicatoron=False, compound="left", anchor="w", bg=FROST,
                                    activebackground=FROST_HOVER, selectcolor=FROST, relief="flat",
@@ -684,7 +706,7 @@ class App:
             search.pack(side="left", expand=True, fill="x")
         listing = tk.Frame(panel, bg=FROST)
         listing.pack(fill="x")
-        off, on = self.indicators
+        off, on = self.indicators[None]
         style = ttk.Style(panel)
         style.configure("CheckMenu.Treeview", font=(FONT, 11, "bold"), background=FROST,
                         fieldbackground=FROST, borderwidth=0, rowheight=off.height()+4)
@@ -797,7 +819,7 @@ class App:
             "SERVERCHAN_SENDKEY": ("SendKey", "从 Server 酱 Turbo 的 SendKey 页面复制。"),
             "WECOM_WEBHOOK": ("Webhook URL", "从企业微信群的机器人设置复制完整地址。"),
         }
-        off, on = self.indicators
+        off, on = self.indicators[None]
         tick_style = dict(indicatoron=False, image=off, selectimage=on, compound="left",
                           selectcolor=FROST, bg=FROST, activebackground=FROST_HOVER, anchor="w",
                           relief="flat", offrelief="flat", overrelief="flat", bd=0, cursor="hand2")
