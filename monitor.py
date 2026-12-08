@@ -49,6 +49,15 @@ CREDENTIAL_FIELDS = {"desktop": (), "bark": ("BARK_DEVICE_KEY",), "ntfy": ("NTFY
                      "serverchan": ("SERVERCHAN_SENDKEY",), "wecom": ("WECOM_WEBHOOK",)}
 
 
+def profile_channels(profile):
+    channels = profile.get("channels")
+    if channels is None:
+        channels = notification_channels(profile["channel"], profile["desktop"])
+    if not channels or any(name not in CREDENTIAL_FIELDS for name in channels):
+        raise ValueError("请至少选择一种有效的通知方式。")
+    return tuple(name for name in CREDENTIAL_FIELDS if name in channels)
+
+
 def desktop_notice_profile(preferences):
     path = Path(preferences).with_name("desktop-notifications.dpapi")
     if path.exists():
@@ -95,12 +104,14 @@ def settings(preferences=None):
         raise ValueError("interval_minutes 应为 1–600 的整数")
     channel = "desktop" if desktop_only else os.getenv("NOTIFY_CHANNEL") or cfg["channel"]
     if preferences is not None and (profile := desktop_notice_profile(preferences)):
-        channel = profile["channel"]
-        cfg["desktop_notifications"] = profile["desktop"]
-        for key in CREDENTIAL_FIELDS[channel]:
-            os.environ[key] = profile["credentials"].get(key, "")
-    if channel not in ("bark", "ntfy", "desktop", "serverchan", "wecom"):
-        raise ValueError("未知通知渠道")
+        channels = profile_channels(profile)
+        for name in channels:
+            for key in CREDENTIAL_FIELDS[name]:
+                os.environ[key] = profile["credentials"].get(key, "")
+    else:
+        if channel not in CREDENTIAL_FIELDS:
+            raise ValueError("未知通知渠道")
+        channels = notification_channels(channel, cfg.get("desktop_notifications", True))
     campus = cfg.get("campus", "翔安")
     if not isinstance(campus, str) or campus not in http_inventory.VENUES:
         raise ValueError('campus 应为 "翔安" 或 "思明"')
@@ -110,7 +121,7 @@ def settings(preferences=None):
             or len(set(sports)) != len(sports)):
         raise ValueError('sports 应为非空列表，可选 "badminton" 和 "gym"，每项只能出现一次')
     hours, windows = time_settings(cfg, campus)
-    return n, notification_channels(channel, cfg.get("desktop_notifications", True)), tuple(sports), campus, hours, windows
+    return n, channels, tuple(sports), campus, hours, windows
 
 
 def clock_value(value, field):
@@ -504,7 +515,9 @@ def main():
     minutes, channels, sports, campus, hours, slot_windows = settings(args.preferences)
     names = "、".join(http_inventory.VENUES[campus][s].name for s in sports)
     if action == "bind":
-        http_inventory.bind_monitor(sports, campus)
+        closed = http_inventory.bind_monitor(sports, campus)
+        if not closed:
+            LOG.warning("厦大体育窗口仍打开，请手动关闭。")
         LOG.info("已验证场次查询，本人会话已加密保存。")
         return 0
     if action == "test-notify":

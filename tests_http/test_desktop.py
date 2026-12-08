@@ -27,6 +27,28 @@ class DesktopTest(unittest.TestCase):
         # Release destroyed Tk interpreters on the UI thread before worker tests.
         self.addCleanup(gc.collect)
 
+    def test_avatar_click_does_nothing_and_account_menu_still_opens(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            path = folder / "session"
+            path.touch()
+            root = tk.Tk()
+            self.addCleanup(root.destroy)
+            root.attributes("-alpha", 0)
+            with patch.dict(gui["App"].__init__.__globals__, PREFS=folder/"prefs",
+                            MONITOR_SESSION=path, load_session=lambda _: {}):
+                app = gui["App"](root)
+                root.update()
+                with patch("tkinter.messagebox.askokcancel") as prompt:
+                    app.account.event_generate("<Button-1>", x=19, y=20)
+                    prompt.assert_not_called()
+                self.assertIsNone(app.panel)
+                app.account.event_generate("<Button-1>", x=app.account.winfo_width()-20, y=20)
+                self.assertEqual([w["text"] for w in app.panel.winfo_children()], ["退出账号"])
+                panel = app.panel
+                app.account.event_generate("<Button-1>", x=19, y=20)
+                self.assertIs(app.panel, panel)
+
     def test_notification_draft_and_saved_profile(self):
         with tempfile.TemporaryDirectory() as directory:
             prefs = Path(directory) / "prefs.json"
@@ -40,7 +62,7 @@ class DesktopTest(unittest.TestCase):
                 app = gui["App"](root)
                 def click(text):
                     next(w for w in descendants(app.panel)
-                         if isinstance(w, (tk.Button, tk.Radiobutton)) and w["text"] == text).invoke()
+                         if isinstance(w, (tk.Button, tk.Checkbutton)) and w["text"] == text).invoke()
                 def open_bark():
                     app.options("bell")
                     click("Bark")
@@ -56,11 +78,11 @@ class DesktopTest(unittest.TestCase):
                      patch("tkinter.messagebox.showinfo") as popup:
                     click("测试当前配置")
                     self.wait_for(root, lambda: not app.testing_notice)
-                    self.assertEqual(send.call_args.args[1], ("bark", "desktop"))
+                    self.assertEqual(send.call_args.args[1], ("desktop", "bark"))
                     self.assertEqual(send.call_args.args[2]["BARK_DEVICE_KEY"], "draft-key")
                     self.assertIn("发送失败", popup.call_args.args[1])
                     self.assertEqual(monitor.desktop_notice_profile(prefs), profile)
-                    click("取消")
+                    app.options("bell")
                     app.test_button.invoke()
                     self.wait_for(root, lambda: not app.testing_notice)
                     self.assertEqual(send.call_args.args[1], ("desktop",))
@@ -70,13 +92,18 @@ class DesktopTest(unittest.TestCase):
                 entry.insert(0, "saved-key")
                 click("保存")
                 self.assertIsNone(app.panel)
-                self.assertEqual(monitor.settings(prefs)[1], ("bark", "desktop"))
+                self.assertEqual(monitor.settings(prefs)[1], ("desktop", "bark"))
                 self.assertEqual(monitor.os.environ["BARK_DEVICE_KEY"], "saved-key")
                 self.assertNotIn(b"saved-key", prefs.with_name("desktop-notifications.dpapi").read_bytes())
                 app.options("bell")
-                click("仅桌面通知")
+                click("Bark")
                 click("保存")
                 self.assertEqual(open_bark().get(), "saved-key")
+                click("ntfy")
+                entries = [w for w in descendants(app.panel) if isinstance(w, ttk.Entry)]
+                entries[1].insert(0, "sample-topic")
+                click("保存")
+                self.assertEqual(monitor.settings(prefs)[1], ("desktop", "bark", "ntfy"))
 
     def test_start_stop_child(self):
         with tempfile.TemporaryDirectory() as directory:

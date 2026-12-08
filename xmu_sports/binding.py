@@ -3,6 +3,7 @@ import ctypes
 from ctypes import wintypes
 import time
 
+from . import binding_log
 from .windows_ui import (
     desktop_context, find_windows, foreground_target, invoke_visible_label,
     open_mini_menu, restore_target, stadium_page, visible_text_controls,
@@ -48,6 +49,28 @@ class BindingWindow:
         self.root = self.desktop.window(handle=chosen["hwnd"]).wrapper_object()
         return self.root
 
+    def close_after_binding(self):
+        """Request a normal close only for the final verified mini-program window."""
+        hwnd, pid = self.window["hwnd"], self.window["pid"]
+        def still_visible():
+            return any(w["hwnd"] == hwnd and w["pid"] == pid and w["visible"]
+                       for w in find_windows())
+
+        if not still_visible():
+            return True
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        post = user32.PostMessageW
+        post.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        post.restype = wintypes.BOOL
+        if not post(hwnd, 0x0010, 0, 0):  # WM_CLOSE
+            return not still_visible()
+        deadline = time.monotonic() + 2
+        while still_visible():
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+        return True
+
     def page(self):
         self.bind(activate=False)
         return stadium_page(self.root)
@@ -79,11 +102,13 @@ class BindingWindow:
         invoke_visible_label(self.root, label)
 
     def route(self, label, path, ready_label):
-        self.invoke(label)
-        self.wait(lambda: (self.page() or {}).get("path") == path and ready_label in self.labels())
+        with binding_log.step("进入" + label):
+            self.invoke(label)
+            self.wait(lambda: (self.page() or {}).get("path") == path and ready_label in self.labels())
 
     def prepare(self, label="羽毛球", name="翔安校区羽毛球场", stadium=13):
-        self.bind()
+        with binding_log.step("定位并激活厦大体育窗口"):
+            self.bind()
         # Re-entry only navigates away; it never cancels an existing order.
         # This also recovers from yesterday's unfinished confirmation page.
         if "重新进入" not in self.labels():

@@ -1,4 +1,6 @@
 """Persist a verified session for this Windows user using DPAPI."""
+import base64
+import io
 import ctypes
 from ctypes import wintypes
 from datetime import datetime
@@ -10,6 +12,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from . import binding_log
 from .service import API_BASE, ORIGIN, CHINA_TIME, AuthenticationRequired, BlockRedirects, ProbeError
 
 MAGIC = b"XMU-SPORTS-DPAPI-1\x00"
@@ -89,6 +92,74 @@ def entry_parameters(entry_url: str) -> dict:
         raise ProbeError("入口地址格式不正确。") from None
 
 
+def log_profile_fields(source, payload):
+    # Only known schema labels may reach the log. Dynamic map keys can be user IDs.
+    fields = {"nickname", "displayname", "username", "name", "wxname", "wechatname",
+              "avatar", "avatarurl", "headimg", "headimgurl", "headimage", "headurl",
+              "portrait", "portraiturl", "photo", "photourl", "昵称", "头像"}
+    containers = {"data", "userinfo", "user", "profile", "result", "account", "wechat"}
+    found = set()
+    pending = [(source, payload)]
+    while pending:
+        path, value = pending.pop()
+        if isinstance(value, list):
+            pending.extend((path + "[]", item) for item in value if isinstance(item, (dict, list)))
+        elif isinstance(value, dict):
+            for key, item in value.items():
+                label = key.lower().replace("_", "").replace("-", "")
+                if label in fields:
+                    state = "有值" if isinstance(item, str) and item.strip() else "空或非文本"
+                    found.add(f"{path}.{key}={state}")
+                if isinstance(item, (dict, list)):
+                    pending.append((path + "." + (key if label in containers else "*"), item))
+    binding_log.LOG.info("%s 资料候选字段：%s", source, "，".join(sorted(found)) or "未命中")
+
+
+def wechat_profile(parameters, response):
+    """Read optional display fields from the current account's normal login response."""
+    profile = {}
+    log_profile_fields("entry", parameters)
+    log_profile_fields("checkLogin", response)
+    data = response.get("data", {})
+    candidates = [parameters]
+    if isinstance(data, dict) and str(data.get("uid", parameters["uid"])) == str(parameters["uid"]):
+        candidates = [data.get("userInfo"), data, *candidates]
+    avatar_url = None
+    for source in candidates:
+        if not isinstance(source, dict) or str(source.get("uid", parameters["uid"])) != str(parameters["uid"]):
+            continue
+        name = source.get("nickName") or source.get("nickname")
+        if isinstance(name, str) and name.strip():
+            profile.setdefault("nickname", " ".join(name.split())[:64])
+        address = source.get("avatarUrl") or source.get("headimgurl")
+        if not avatar_url and isinstance(address, str):
+            try:
+                url = urllib.parse.urlsplit(address)
+                if (url.scheme == "https" and url.hostname in {"wx.qlogo.cn", "thirdwx.qlogo.cn"}
+                        and not url.username and not url.password and url.port in (None, 443)):
+                    avatar_url = address
+            except ValueError:
+                pass
+    if avatar_url:
+        # A separate opener keeps venue cookies out of the avatar request.
+        from PIL import Image, ImageOps, UnidentifiedImageError
+        try:
+            with urllib.request.build_opener(BlockRedirects()).open(avatar_url, timeout=3) as reply:
+                raw = reply.read(1024 * 1024 + 1)
+            if len(raw) <= 1024 * 1024:
+                with Image.open(io.BytesIO(raw)) as image:
+                    if max(image.size) <= 2048:
+                        thumb = ImageOps.fit(image.convert("RGB"), (80, 80))
+                        small = io.BytesIO()
+                        thumb.save(small, "PNG")
+                        profile["avatar"] = base64.b64encode(small.getvalue()).decode("ascii")
+        except (OSError, ValueError, ProbeError, Image.DecompressionBombError, UnidentifiedImageError):
+            pass
+    binding_log.LOG.info("绑定资料解析：昵称=%s，可用头像地址=%s，头像已读取=%s",
+                         bool(profile.get("nickname")), bool(avatar_url), bool(profile.get("avatar")))
+    return profile
+
+
 def bootstrap(entry_url: str) -> dict:
     parameters = entry_parameters(entry_url)
     jar = http.cookiejar.CookieJar()
@@ -138,5 +209,6 @@ def bootstrap(entry_url: str) -> dict:
         "origin": ORIGIN,
         "cookie": cookie,
         "uid": parameters["uid"],
+        "wechat_profile": wechat_profile(parameters, payload),
         "created_at": datetime.now(CHINA_TIME).isoformat(),
     }

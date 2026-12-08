@@ -1,4 +1,6 @@
 """本地场馆提醒窗口。所有场次直接使用查询后端的场馆定义。"""
+import base64
+import io
 import json
 import os
 import queue
@@ -13,69 +15,31 @@ from collections import deque
 from pathlib import Path
 from tkinter import font as tkfont, messagebox, ttk
 
-from PIL import Image, ImageDraw, ImageTk
+from PIL import Image, ImageDraw, ImageFilter, ImageTk
 
 import monitor
+from xmu_sports.session import load_session
+from xmu_sports.service import ProbeError
 from http_inventory import MONITOR_SESSION, VENUES
 
 ROOT = Path(__file__).resolve().parent
 PREFS = ROOT / ".runtime" / "desktop-preferences.json"
-BG, WHITE, INK, MUTED, BLUE = "#f2f4f9", "#ffffff", "#192333", "#526174", "#0867ec"
+BG, WHITE, INK, MUTED, BLUE = "#f2f5f9", "#ffffff", "#192943", "#586780", "#1168eb"
+FROST, FROST_HOVER = "#eff4f9", "#dbe9fa"
 FONT = "微软雅黑"
 
 
-def choice_indicator(root, sport, checked):
+def choice_indicator(root, checked):
     # Draw above display resolution so the small outlines stay smooth.
-    image = Image.new("RGBA", (224, 96))
+    image = Image.new("RGBA", (92, 96))
     pen = ImageDraw.Draw(image)
     pen.rounded_rectangle((4, 18, 64, 78), radius=14, fill=BLUE if checked else WHITE,
                           outline=BLUE if checked else "#a7afbd", width=5)
     if checked:
         pen.line([(17, 48), (29, 59), (51, 34)], fill=WHITE, width=7, joint="curve")
-    if sport == "badminton":
-        edge, fill = "#276b65", "#b9f0df"
-        for tip in [(143, 8), (162, 17), (177, 31)]:
-            x, y = tip
-            pen.polygon([(133, 67), (x-6, y+4), (x, y-2), (x+7, y), (x+10, y+8),
-                         (145, 73)], fill=fill, outline=edge, width=4)
-        pen.ellipse((119, 58, 149, 86), fill=fill, outline=edge, width=5)
-        pen.line((128, 57, 151, 71), fill=edge, width=5)
-    elif sport == "gym":
-        edge, fill = "#494987", "#a5aff9"
-        pen.rounded_rectangle((110, 42, 203, 54), radius=5, fill=fill, outline=edge, width=4)
-        for x, y, bottom in [(115, 28, 68), (127, 16, 80), (174, 16, 80), (186, 28, 68)]:
-            pen.rounded_rectangle((x, y, x+13, bottom), radius=5, fill=fill, outline=edge, width=4)
     scale = root.winfo_fpixels("1i") / 96
-    if sport is None:
-        image = image.crop((0, 0, 92, 96))
-    elif checked is None:
-        image = image.crop((105, 0, 209, 96))
     size = (round(image.width * scale / 4), round(image.height * scale / 4))
     return ImageTk.PhotoImage(image.resize(size, Image.Resampling.LANCZOS), master=root)
-
-
-def reminder_icons(root):
-    images = {}
-    side = round(root.winfo_fpixels("1i") * 18 / 96)
-    for key in ("clock", "repeat", "bell"):
-        image = Image.new("RGBA", (80, 80))
-        pen = ImageDraw.Draw(image)
-        if key == "clock":
-            pen.ellipse((8, 8, 72, 72), outline=INK, width=5)
-            pen.line([(39, 20), (39, 40), (53, 48)], fill=INK, width=5)
-        elif key == "repeat":
-            pen.arc((9, 10, 70, 70), 196, 332, fill=INK, width=5)
-            pen.line([(68, 14), (68, 29), (53, 29)], fill=INK, width=5)
-            pen.arc((9, 10, 70, 70), 16, 152, fill=INK, width=5)
-            pen.line([(12, 66), (12, 51), (27, 51)], fill=INK, width=5)
-        else:
-            pen.ellipse((36, 6, 44, 14), fill=INK)
-            pen.arc((18, 12, 62, 53), 180, 360, fill=INK, width=5)
-            pen.line([(20, 32), (19, 49), (12, 59), (12, 61), (68, 61),
-                      (68, 59), (61, 49), (60, 32)], fill=INK, width=5, joint="curve")
-            pen.arc((31, 56, 49, 74), 0, 180, fill=INK, width=5)
-        images[key] = ImageTk.PhotoImage(image.resize((side, side), Image.Resampling.LANCZOS), master=root)
-    return images
 
 
 def save_json(path, values):
@@ -100,10 +64,60 @@ def label(parent, text, size=11, color=INK, **kwargs):
 
 
 def button(parent, text, command, primary=False):
-    bg = BLUE if primary else WHITE
+    bg = BLUE if primary else (FROST if parent["bg"] == FROST else WHITE)
     return tk.Button(parent, text=text, command=command, font=(FONT, 11, "bold"),
                      bg=bg, fg=WHITE if primary else INK, activebackground="#dae6fa",
                      relief="flat", bd=0, padx=13, pady=5, cursor="hand2")
+
+
+def glass_image(parent, width, height, outside, hover=False, density=1):
+    scale = parent.winfo_fpixels("1i") / 96
+    # Composite a frosted tint and soft edge over the header's background.
+    w, h = width * density, height * density
+    rim = (density, density, w - density - 1, h - 3*density)
+    radius = min(h // 2, round(9 * scale * density))
+    mask = Image.new("L", (w, h))
+    ImageDraw.Draw(mask).rounded_rectangle(rim, radius, fill=255)
+    shadow = Image.new("L", (w, h))
+    ImageDraw.Draw(shadow).rounded_rectangle((density, 2*density, w-density-1, h-density-1), radius, fill=60)
+    image = Image.new("RGB", (w, h), outside)
+    image.paste("#788ca5", mask=shadow.filter(ImageFilter.GaussianBlur(1.6*density)))
+    tint = Image.linear_gradient("L").resize((w, h))
+    frost = Image.composite(Image.new("RGB", (w, h), FROST_HOVER if hover else "#e5edf5"),
+                            Image.new("RGB", (w, h), "#fcfeff"), tint)
+    image.paste(frost, mask=mask)
+    ImageDraw.Draw(image).rounded_rectangle(rim, radius, outline="#fbfdff", width=density)
+    return ImageTk.PhotoImage(image.resize((width, height), Image.Resampling.LANCZOS), master=parent)
+
+
+
+def glass_panel(parent, outside):
+    panel = tk.Frame(parent, bg=FROST, padx=10, pady=8, bd=0)
+    backdrop = tk.Label(panel, bg=outside, bd=0, highlightthickness=0)
+    backdrop.place(x=0, y=0, relwidth=1, relheight=1, bordermode="outside")
+    backdrop.lower()
+    def resize(event):
+        if event.width >= 12 and event.height >= 12:
+            backdrop.image = glass_image(panel, event.width, event.height, outside)
+            backdrop.configure(image=backdrop.image)
+    panel.bind("<Configure>", resize)
+    return panel
+
+
+def account_menu_item(panel, caption, command):
+    face = tkfont.Font(family=FONT, size=10)
+    scale = panel.winfo_fpixels("1i") / 96
+    width = face.measure(caption) + round(24 * scale)
+    height = max(face.metrics("linespace") + round(10 * scale), round(32 * scale))
+
+    normal, hover = [glass_image(panel, width, height, BG, state, density=3) for state in (False, True)]
+    item = tk.Button(panel, text=caption, font=face, fg=INK, activeforeground=BLUE,
+                     image=normal, compound="center", bg=BG, activebackground=BG,
+                     bd=0, relief="flat", highlightthickness=0, padx=0, pady=0,
+                     cursor="hand2", command=command)
+    item.bind("<Enter>", lambda _: item.configure(image=hover, fg=BLUE))
+    item.bind("<Leave>", lambda _: item.configure(image=normal, fg=INK))
+    item.pack()
 
 
 def rounded_row(parent):
@@ -119,7 +133,7 @@ def rounded_row(parent):
                                w, inset, w, h-inset, w, h, w-inset, h, inset, h,
                                0, h, 0, h-inset, smooth=True, fill=WHITE, tags="background")
         surface.tag_lower("background")
-        surface.itemconfigure(window, width=max(1, w-2*inset), height=h-8)
+        surface.itemconfigure(window, width=max(1, w-2*inset))
     surface.bind("<Configure>", resize)
     row.bind("<Configure>", lambda _: surface.configure(height=row.winfo_reqheight()+8)
              if surface.winfo_reqheight() != row.winfo_reqheight()+8 else None)
@@ -144,9 +158,7 @@ class App:
         root.bind("<ButtonPress-1>", self.outside, add="+")
         root.bind("<Escape>", lambda _: self.dismiss(), add="+")
         self.sports = {s: tk.BooleanVar(value=s in sports) for s in VENUES[campus]}
-        self.reminders = reminder_icons(root)
-        self.indicators = {s: [choice_indicator(root, s, state) for state in (False, True)]
-                           for s in (*self.sports, None)}
+        self.indicators = [choice_indicator(root, checked) for checked in (False, True)]
         self.selections = saved.get("campus_selections", {})
         self.selections[campus] = {}
         for sport, venue in VENUES[campus].items():
@@ -157,25 +169,55 @@ class App:
         self.channel_names = {"desktop":"桌面通知", "bark":"Bark", "ntfy":"ntfy", "serverchan":"Server 酱", "wecom":"企业微信"}
         self.notice = monitor.desktop_notice_profile(PREFS)
         if self.notice is None:
-            self.notice = dict(channel=channels[0], desktop="desktop" in channels,
+            self.notice = dict(channels=list(channels),
                                credentials={k: os.getenv(k, "") for fields in monitor.CREDENTIAL_FIELDS.values() for k in fields})
         self.testing_notice = False
+        self.logout_pending = False
         self.proc = None
         self.events = queue.Queue()
         self.lines = deque(maxlen=160)
         self.status = tk.StringVar(value="尚未启动")
         self.detail = tk.StringVar()
-        self.result_icons = {s: choice_indicator(root, s, None) for s in self.sports}
         root.title("场馆提醒")
         root.configure(bg=BG)
         root.geometry(f"740x{min(790, root.winfo_screenheight()-80)}")
         root.minsize(640, 620)
         root.option_add("*Font", (FONT, 11, "bold"))
-        self.body = tk.Frame(root, bg=BG)
-        self.body.pack(fill="both", expand=True, padx=34, pady=18)
+        self.snapshot = None
+        self.expanded_days = set()
+        viewport = tk.Canvas(root, bg=BG, bd=0, highlightthickness=0)
+        viewport.pack(side="left", fill="both", expand=True)
+        self.page_scroll = ttk.Scrollbar(root, command=viewport.yview)
+        def scroll_range(first, last):
+            self.page_scroll.set(first, last)
+            if float(first) > 0 or float(last) < 1:
+                self.page_scroll.pack(side="right", fill="y")
+            else:
+                self.page_scroll.pack_forget()
+        viewport.configure(yscrollcommand=scroll_range)
+        self.body = tk.Frame(viewport, bg=BG)
+        window = viewport.create_window(34, 18, window=self.body, anchor="nw")
+        def layout(event=None):
+            width = max(1, viewport.winfo_width()-68)
+            height = max(viewport.winfo_height()-36, self.body.winfo_reqheight())
+            viewport.itemconfigure(window, width=width)
+            viewport.configure(scrollregion=(0, 0, width+68, height+36))
+        viewport.bind("<Configure>", layout)
+        self.body.bind("<Configure>", layout)
+        def wheel(event):
+            if viewport.yview() != (0., 1.) and not isinstance(event.widget, (tk.Listbox, ttk.Treeview)):
+                viewport.yview_scroll(-1 if event.delta > 0 else 1, "units")
+        root.bind("<MouseWheel>", wheel, add="+")
+        self.status.trace_add("write", lambda *_: self.paint_status())
         self.draw()
         root.protocol("WM_DELETE_WINDOW", self.close)
-        root.after(120, self.tick)
+        self.tick_job = root.after(120, self.tick)
+        def cancel_callbacks(event):
+            if event.widget is self.body:
+                for job in (self.tick_job, self.slide_job, self.reveal_job):
+                    if job:
+                        root.after_cancel(job)
+        self.body.bind("<Destroy>", cancel_callbacks)
 
     def slots(self, sport):
         data = self.selections.setdefault(self.campus, {})
@@ -193,13 +235,111 @@ class App:
             windows[s] = [] if set(slots) == venue.hours else slots
         return dict(campus=self.campus, sports=selected, slot_windows=windows,
                     campus_selections=self.selections, monitor_start=self.hours[0],
-                    monitor_end=self.hours[1], interval_minutes=self.minutes, desktop_only=self.notice["channel"] == "desktop")
+                    monitor_end=self.hours[1], interval_minutes=self.minutes, desktop_only=monitor.profile_channels(self.notice) == ("desktop",))
 
     def card(self):
         return rounded_row(self.body)
 
     def heading(self, title):
         label(self.body, title, 12).pack(anchor="w", pady=(13, 5))
+
+    def paint_status(self):
+        state = self.status.get()
+        color, fill = MUTED, "#e4e9f1"
+        if state == "监控中":
+            color, fill = "#b32236", "#ffebec"
+        elif state.startswith("等待中"):
+            color, fill = "#865515", "#fff1d3"
+        face = tkfont.Font(family=FONT, size=10, weight="bold")
+        width = face.measure(state) + 35
+        badge = self.badge
+        badge.configure(width=width)
+        badge.delete("all")
+        badge.create_line(14, 15, width-14, 15, width=27, capstyle="round", fill=fill)
+        badge.create_oval(10, 11, 18, 19, fill=color, outline="")
+        badge.create_text(24, 15, text=state, anchor="w", fill=color, font=(FONT, 10, "bold"))
+
+    def draw_account(self):
+        bound = MONITOR_SESSION.is_file()
+        name = "账号绑定"
+        profile = {}
+        self.account_photo = None
+        if bound:
+            try:
+                session = load_session(MONITOR_SESSION)
+                profile = session.get("wechat_profile") or {}
+                name = profile.get("nickname") or "教练我要打羽毛球"
+                if len(name) > 12:
+                    name = name[:11] + "…"
+            except ProbeError:
+                bound = False
+                name = "重新绑定"
+        width = tkfont.Font(family=FONT, size=10, weight="bold").measure(name) + (115 if bound else 36)
+        account = self.account
+        account.delete("all")
+        account.configure(width=width)
+        account.create_line(18, 20, width-18, 20, width=36, capstyle="round", fill=WHITE)
+        if bound:
+            account.create_oval(5, 6, 33, 34, fill="#deeee9", outline="")
+            if profile.get("avatar"):
+                try:
+                    with Image.open(io.BytesIO(base64.b64decode(profile["avatar"]))) as image:
+                        face = image.convert("RGBA").resize((28, 28), Image.Resampling.LANCZOS)
+                    mask = Image.new("L", face.size)
+                    ImageDraw.Draw(mask).ellipse((0, 0, 27, 27), fill=255)
+                    face.putalpha(mask)
+                    self.account_photo = ImageTk.PhotoImage(face, master=self.root)
+                except (OSError, ValueError):
+                    pass
+            if self.account_photo:
+                account.create_image(19, 20, image=self.account_photo)
+            else:
+                # Feather skirt, binding and cork of a shuttlecock tilted towards the net.
+                edge = "#367468"
+                account.create_polygon(11, 18, 10, 12, 14, 13, 15, 10, 19, 13,
+                                       21, 10, 24, 12, 26, 12, 23, 22, 19, 24,
+                                       fill="#ffffff", outline=edge)
+                account.create_line(14, 14, 20, 22, fill=edge)
+                account.create_line(20, 13, 21, 21, fill=edge)
+                account.create_oval(18, 21, 25, 28, fill="#e8bf83", outline=edge)
+                account.create_line(18, 24, 24, 21, fill=edge, width=2)
+        if bound:
+            account.create_text(width-16, 20, text="已绑定 ▾", anchor="e", fill=MUTED, font=(FONT, 9))
+        account.create_text(42 if bound else 18, 20, text=name, anchor="w", fill=INK, font=(FONT, 10, "bold"))
+        self.anchors["account"] = account
+        account.bind("<Motion>", lambda event: account.configure(
+            cursor="arrow" if bound and event.x < 36 else "hand2"))
+
+        def account_details(event):
+            if not bound:
+                self.action("bind")
+                return
+            if event.type == tk.EventType.ButtonPress and event.x < 36:
+                return "break"
+            panel = self.dropdown("account")
+            if panel is not None:
+                caption = "停止监控并退出账号" if self.proc else "退出账号"
+                account_menu_item(panel, caption, self.logout)
+        for event in ("<Button-1>", "<Return>", "<space>"):
+            account.bind(event, account_details)
+
+    def logout(self):
+        self.dismiss()
+        if self.proc:
+            self.logout_pending = True
+            if not self.stopping:
+                self.stop()
+            return
+        try:
+            MONITOR_SESSION.unlink(missing_ok=True)
+        except OSError:
+            self.draw()
+            self.detail.set("未能移除本机绑定，请稍后重试。")
+            return
+        self.snapshot = None
+        self.expanded_days.clear()
+        self.status.set("尚未启动")
+        self.draw()
 
     def draw(self):
         self.dismiss()
@@ -211,18 +351,22 @@ class App:
         top = tk.Frame(self.body, bg=BG)
         top.pack(fill="x")
         label(top, "空场监控", 23).pack(side="left")
-        label(top, "", 10, color=MUTED, textvariable=self.status).pack(side="left", padx=14)
-        self.account = button(top, "账号绑定", lambda: self.action("bind"))
+        self.badge = tk.Canvas(top, height=30, bg=BG, highlightthickness=0)
+        self.badge.pack(side="left", padx=14)
+        self.paint_status()
+        self.account = tk.Canvas(top, height=40, bg=BG, highlightthickness=0, cursor="hand2", takefocus=1)
         self.account.pack(side="right")
+        self.draw_account()
         label(self.body, "检查今天和明天的场次，有空位时通知你。", color=MUTED).pack(anchor="w", pady=(4, 13))
         row = self.card()
         label(row, "校区").pack(side="left")
-        self.track = tk.Canvas(row, width=152, height=34, bg="#edf0f6", bd=0,
-                               highlightthickness=1, highlightbackground=WHITE, takefocus=1, cursor="hand2")
+        self.track = tk.Canvas(row, width=152, height=34, bg=WHITE, bd=0,
+                               highlightthickness=0, highlightbackground=WHITE, takefocus=1, cursor="hand2")
         self.track.pack(side="right")
         self.campuses = list(VENUES)
         self.position = self.campuses.index(self.campus)
-        self.thumb = self.track.create_line(17, 17, 59, 17, width=32, capstyle="round", fill=BLUE)
+        self.track.create_line(17, 17, 135, 17, width=34, capstyle="round", fill="#e9eef5")
+        self.thumb = self.track.create_line(17, 17, 59, 17, width=30, capstyle="round", fill=BLUE)
         self.captions = [self.track.create_text(38+76*i, 17, text=c, font=(FONT, 11, "bold"))
                          for i, c in enumerate(self.campuses)]
         self.paint_campus(self.position)
@@ -236,7 +380,7 @@ class App:
                 tk.Frame(group, bg="#eceef3", height=1).pack(fill="x")
             row = tk.Frame(group, bg=WHITE)
             row.pack(fill="x")
-            off, on = self.indicators[s]
+            off, on = self.indicators
             tk.Checkbutton(row, text=venue.label, variable=self.sports[s], bg=WHITE, activebackground=WHITE,
                            indicatoron=False, image=off, selectimage=on, compound="left", selectcolor=WHITE,
                            relief="flat", offrelief="flat", overrelief="flat", bd=0, padx=3, pady=2,
@@ -252,7 +396,6 @@ class App:
                 tk.Frame(group, bg="#eceef3", height=1).pack(fill="x")
             row = tk.Frame(group, bg=WHITE)
             row.pack(fill="x")
-            tk.Label(row, image=self.reminders[icon], bg=WHITE).pack(side="left", padx=(3, 10))
             label(row, name).pack(side="left")
             self.anchors[icon] = button(row, val + "   ▾", lambda key=icon: self.options(key))
             self.anchors[icon].pack(side="right")
@@ -272,6 +415,8 @@ class App:
             self.detail.set("首次使用请先登录电脑微信，并打开一个「厦大体育」小程序窗口。")
         label(self.body, "", 9, color=MUTED, textvariable=self.detail, wraplength=600, anchor="w", justify="left").pack(fill="x")
 
+        self.open_results()
+
     def slot_summary(self, sport):
         slots = self.slots(sport)
         summary = ("全部时段" if set(slots) == VENUES[self.campus][sport].hours else
@@ -279,11 +424,9 @@ class App:
         return summary + "   ▾"
 
     def open_results(self):
-        self.expanded_days = set()
-        self.snapshot = None
         area = tk.Frame(self.body, bg=WHITE)
         area.pack(fill="both", expand=True, pady=(3, 0))
-        canvas = tk.Canvas(area, bg=WHITE, highlightthickness=0, height=1)
+        canvas = tk.Canvas(area, bg=WHITE, highlightthickness=0, height=170)
         scroll = ttk.Scrollbar(area, command=canvas.yview)
         canvas.pack(side="left", fill="both", expand=True)
         def scroll_range(first, last):
@@ -323,8 +466,7 @@ class App:
         for idx, (sport, observations) in enumerate(data["sports"].items()):
             row = idx*2+2
             tk.Frame(table, bg="#e5eaf0", height=1).grid(row=row-1, columnspan=3, sticky="ew", pady=4)
-            label(table, VENUES[data["campus"]][sport].label, image=self.result_icons[sport],
-                  compound="left", padx=4).grid(row=row, column=0, sticky="nw", padx=(0, 14))
+            label(table, VENUES[data["campus"]][sport].label, padx=4).grid(row=row, column=0, sticky="nw", padx=(0, 14))
             for col, day in enumerate(data["days"], 1):
                 record = observations.get(day, {"error": "尚未返回"})
                 choices = record.get("slots", [])
@@ -393,11 +535,13 @@ class App:
             self.root.after_cancel(self.reveal_job)
             self.reveal_job = None
         if self.panel is not None:
+            if self.open_key == "bell":
+                self.anchors["bell"].configure(text=self.notice_summary() + "   ▾", fg=INK)
             self.panel.destroy()
             self.panel = self.open_key = None
 
     def outside(self, event):
-        if self.panel is None:
+        if self.panel is None or event.widget is self.page_scroll:
             return
         widget = event.widget
         while widget:
@@ -409,11 +553,15 @@ class App:
     def dropdown(self, key):
         previous = self.open_key
         self.dismiss()
-        if previous == key or self.proc:
+        if previous == key or (self.proc and (key != "account" or self.mode != "run")):
             return None
         self.open_key = key
-        self.panel = tk.Frame(self.root, bg=WHITE, padx=10, pady=8, highlightthickness=1,
-                              highlightbackground="#cbd2dc")
+        if key == "bell":
+            self.anchors[key].configure(text=self.notice_summary() + "   ▴", fg=BLUE)
+        if key == "account":
+            self.panel = tk.Frame(self.root, bg=BG, bd=0, highlightthickness=0)
+        else:
+            self.panel = glass_panel(self.root, BG)
         anchor = self.anchors[key]
         self.panel.place(in_=anchor, relx=1, rely=1, anchor="ne", bordermode="outside")
         self.panel.lift()
@@ -436,16 +584,16 @@ class App:
             return
         dlg.place_configure(height=1)
         # Keep the list and footer at full size while their parent reveals them.
-        content = tk.Frame(dlg, bg=WHITE)
+        content = tk.Frame(dlg, bg=FROST)
         content.place(x=0, y=0)
-        viewport = tk.Frame(content, bg=WHITE)
+        viewport = tk.Frame(content, bg=FROST)
         viewport.pack(fill="x")
-        canvas = tk.Canvas(viewport, bg=WHITE, bd=0, highlightthickness=0)
+        canvas = tk.Canvas(viewport, bg=FROST, bd=0, highlightthickness=0)
         scrollbar = ttk.Scrollbar(viewport, orient="vertical", command=canvas.yview)
         scrollbar.pack(side="right", fill="y")
         canvas.pack(side="left", fill="x", expand=True)
         canvas.configure(yscrollcommand=scrollbar.set)
-        rows = tk.Frame(canvas, bg=WHITE)
+        rows = tk.Frame(canvas, bg=FROST)
         canvas.create_window(0, 0, anchor="nw", window=rows)
         def scroll(event):
             if event.delta:
@@ -463,10 +611,10 @@ class App:
 
         for p in sorted(venue.hours):
             v = choices[p] = tk.BooleanVar(value=p in self.slots(sport))
-            off, on = self.indicators[None]
+            off, on = self.indicators
             check = tk.Checkbutton(rows, text=p, variable=v, image=off, selectimage=on,
-                                   indicatoron=False, compound="left", anchor="w", bg=WHITE,
-                                   activebackground=WHITE, selectcolor=WHITE, relief="flat",
+                                   indicatoron=False, compound="left", anchor="w", bg=FROST,
+                                   activebackground=FROST_HOVER, selectcolor=FROST, relief="flat",
                                    offrelief="flat", overrelief="flat", bd=0, cursor="hand2", padx=6, pady=3)
             check.pack(fill="x")
             check.bind("<MouseWheel>", scroll)
@@ -478,7 +626,7 @@ class App:
                          height=min(3, len(choices))*row_height,
                          yscrollincrement=row_height)
         rows.bind("<Configure>", lambda _: canvas.configure(scrollregion=canvas.bbox("all")))
-        bar = tk.Frame(content, bg=WHITE)
+        bar = tk.Frame(content, bg=FROST)
         bar.pack(fill="x", pady=(12, 0))
         error = tk.StringVar()
         def apply():
@@ -525,22 +673,22 @@ class App:
         draft = list(self.hours) if clock else [f"{min(self.minutes, 60)} 分钟"]
         captions = ["开始", "结束"] if clock else [""]
         active = 0
-        header = tk.Frame(panel, bg=WHITE)
+        header = tk.Frame(panel, bg=FROST)
         header.pack(fill="x")
         if not clock:
-            search_bar = tk.Frame(panel, bg=WHITE)
+            search_bar = tk.Frame(panel, bg=FROST)
             search_bar.pack(fill="x", pady=(0, 4))
             label(search_bar, "搜索分钟数", 10).pack(side="left", padx=(0, 6))
             query = tk.StringVar()
             search = ttk.Entry(search_bar, textvariable=query, width=9)
             search.pack(side="left", expand=True, fill="x")
-        listing = tk.Frame(panel, bg=WHITE)
+        listing = tk.Frame(panel, bg=FROST)
         listing.pack(fill="x")
-        off, on = self.indicators[None]
+        off, on = self.indicators
         style = ttk.Style(panel)
-        style.configure("CheckMenu.Treeview", font=(FONT, 11, "bold"), background=WHITE,
-                        fieldbackground=WHITE, borderwidth=0, rowheight=off.height()+4)
-        style.map("CheckMenu.Treeview", background=[("selected", WHITE)], foreground=[("selected", INK)])
+        style.configure("CheckMenu.Treeview", font=(FONT, 11, "bold"), background=FROST,
+                        fieldbackground=FROST, borderwidth=0, rowheight=off.height()+4)
+        style.map("CheckMenu.Treeview", background=[("selected", FROST_HOVER)], foreground=[("selected", INK)])
         tree = ttk.Treeview(listing, show="tree", height=3, style="CheckMenu.Treeview", selectmode="browse")
         tree.column("#0", width=220, stretch=True)
         tree.pack(side="left", fill="x", expand=True)
@@ -598,7 +746,7 @@ class App:
                 self.minutes = int(draft[0].split()[0])
                 finish(draft[0])
         tree.bind("<Return>", lambda _: apply())
-        bar = tk.Frame(panel, bg=WHITE)
+        bar = tk.Frame(panel, bg=FROST)
         bar.pack(fill="x", pady=(4, 0))
         label(bar, "", 9, color=MUTED, textvariable=error).pack(side="left")
         save = button(bar, "保存", apply, True)
@@ -634,12 +782,12 @@ class App:
         reveal()
 
     def notice_summary(self):
-        channels = monitor.notification_channels(self.notice["channel"], self.notice["desktop"])
-        return " + ".join(self.channel_names[c] for c in channels)
+        channels = monitor.profile_channels(self.notice)
+        return " + ".join(self.channel_names[c] for c in channels) if len(channels) <= 2 else f"已选 {len(channels)} 种"
 
     def notice_editor(self, panel):
-        selected = tk.StringVar(value=self.notice["channel"])
-        desktop = tk.BooleanVar(value=self.notice["desktop"])
+        active = monitor.profile_channels(self.notice)
+        selected = {c: tk.BooleanVar(value=c in active) for c in self.channel_names}
         draft = {key: tk.StringVar(value=self.notice["credentials"].get(key, ""))
                  for fields in monitor.CREDENTIAL_FIELDS.values() for key in fields}
         labels = {
@@ -649,105 +797,71 @@ class App:
             "SERVERCHAN_SENDKEY": ("SendKey", "从 Server 酱 Turbo 的 SendKey 页面复制。"),
             "WECOM_WEBHOOK": ("Webhook URL", "从企业微信群的机器人设置复制完整地址。"),
         }
-        off, on = self.indicators[None]
+        off, on = self.indicators
         tick_style = dict(indicatoron=False, image=off, selectimage=on, compound="left",
-                          selectcolor=WHITE, bg=WHITE, activebackground=WHITE, anchor="w",
+                          selectcolor=FROST, bg=FROST, activebackground=FROST_HOVER, anchor="w",
                           relief="flat", offrelief="flat", overrelief="flat", bd=0, cursor="hand2")
-        selector = button(panel, "", lambda: render(not expanded))
-        selector.pack(fill="x")
-        menu = tk.Frame(panel, bg=WHITE, height=1)
-        menu.pack(fill="x")
-        choices = tk.Canvas(menu, bg=WHITE, highlightthickness=0)
-        choices.place(x=0, y=0, relwidth=1, width=-18, relheight=1)
-        scroll = ttk.Scrollbar(menu, orient="vertical", command=choices.yview)
-        scroll.place(relx=1, anchor="ne", width=18, relheight=1)
-        choices.configure(yscrollcommand=scroll.set)
-        items = tk.Frame(choices, bg=WHITE)
-        window = choices.create_window(0, 0, window=items, anchor="nw")
-        choices.bind("<Configure>", lambda e: choices.itemconfigure(window, width=e.width))
-        def wheel(event):
-            if event.delta:
-                choices.yview_scroll(-1 if event.delta > 0 else 1, "units")
-            return "break"
-        choices.bind("<MouseWheel>", wheel)
-        field_clip = tk.Frame(panel, bg=WHITE, height=1)
-        field_clip.pack(fill="x")
-        fields = tk.Frame(field_clip, bg=WHITE)
-        fields.place(x=0, y=0, relwidth=1)
         feedback = tk.StringVar()
-        expanded = False
-        def render(open_menu):
-            nonlocal expanded
-            expanded = open_menu
-            if self.reveal_job is not None:
-                self.root.after_cancel(self.reveal_job)
-                self.reveal_job = None
-            for widget in fields.winfo_children():
-                widget.destroy()
-            feedback.set("")
-            channel = selected.get()
-            selector.configure(text=("仅桌面通知" if channel == "desktop" else self.channel_names[channel])
-                               + ("   ▴" if expanded else "   ▾"))
-            entries = []
-            for key in (() if expanded else monitor.CREDENTIAL_FIELDS[channel]):
-                name, hint = labels[key]
-                saved = " · 已配置" if self.notice["credentials"].get(key) else ""
-                label(fields, name + saved, 10).pack(anchor="w", pady=(4, 1))
-                entry = ttk.Entry(fields, textvariable=draft[key], show="•", width=36)
-                entry.pack(fill="x")
-                entries.append(entry)
-                label(fields, hint, 9, color=MUTED).pack(anchor="w")
-            if entries:
-                def toggle_secret():
-                    reveal = bool(entries[0].cget("show"))
-                    for entry in entries:
-                        entry.configure(show="" if reveal else "•")
-                    visibility.configure(text="隐藏密钥" if reveal else "显示密钥")
-                visibility = button(fields, "显示密钥", toggle_secret)
-                visibility.pack(anchor="e")
-            if not expanded and channel == "desktop":
-                label(fields, "使用本机 Windows 通知，无需填写密钥。", 10).pack(anchor="w", pady=5)
-            elif not expanded:
-                tk.Checkbutton(fields, text="同时发送桌面通知", variable=desktop,
-                               **tick_style).pack(anchor="w", pady=3)
-            panel.update_idletasks()
-            anchor = self.anchors["bell"]
-            row = items.winfo_children()[0].winfo_reqheight()
-            choices.configure(scrollregion=(0, 0, 1, row*len(self.channel_names)), yscrollincrement=row)
-            menu_end = 3*row if expanded else 1
-            fields_end = 1 if expanded else fields.winfo_reqheight()
-            panel_width = max(panel.winfo_reqwidth(), fields.winfo_reqwidth()+24, 324)
-            start_menu, start_fields = int(menu["height"]), int(field_clip["height"])
-            end_height = panel.winfo_reqheight()-start_menu-start_fields+menu_end+fields_end
-            below = self.root.winfo_height() - (anchor.winfo_rooty()-self.root.winfo_rooty()+anchor.winfo_height())
-            # Keep the top stationary during the reveal, including near the window bottom.
-            panel.place_configure(width=panel_width, rely=1, anchor="ne", y=min(0, below-end_height-8))
-            started = time.monotonic()
-            def animate():
-                t = min(1, (time.monotonic()-started)/0.18)
-                weight = 1-(1-t)**3
-                menu.configure(height=round(start_menu+(menu_end-start_menu)*weight))
-                field_clip.configure(height=round(start_fields+(fields_end-start_fields)*weight))
-                self.reveal_job = self.root.after(15, animate) if t < 1 else None
-                if t == 1 and expanded:
-                    choices.yview_moveto(list(self.channel_names).index(channel)/len(self.channel_names))
-            animate()
+        viewport = tk.Frame(panel, bg=FROST)
+        viewport.pack(fill="x")
+        scale = self.root.winfo_fpixels("1i") / 96
+        canvas = tk.Canvas(viewport, width=round(285 * scale), height=round(174 * scale),
+                           bg=FROST, bd=0, highlightthickness=0, yscrollincrement=8)
+        scroll = ttk.Scrollbar(viewport, command=canvas.yview)
+        scroll.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        canvas.configure(yscrollcommand=scroll.set)
+        rows = tk.Frame(canvas, bg=FROST)
+        window = canvas.create_window(0, 0, anchor="nw", window=rows)
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(window, width=e.width))
+        rows.bind("<Configure>", lambda _: canvas.configure(scrollregion=canvas.bbox("all")))
 
-        for key, name in self.channel_names.items():
-            option = tk.Radiobutton(items, text="仅桌面通知" if key == "desktop" else name, variable=selected,
-                                    value=key, command=lambda: render(False), **tick_style)
-            option.pack(fill="x")
-            option.bind("<MouseWheel>", wheel)
-        label(panel, "", 9, color=MUTED, textvariable=feedback, wraplength=360).pack(anchor="w")
-        bar = tk.Frame(panel, bg=WHITE)
+        def wheel(event):
+            canvas.yview_scroll(-3 if event.delta > 0 else 3, "units")
+            return "break"
+
+        def reveal_field(event):
+            top = event.widget.winfo_rooty() - rows.winfo_rooty()
+            bottom = top + event.widget.winfo_height()
+            if top < canvas.canvasy(0):
+                canvas.yview_moveto(top / rows.winfo_height())
+            elif bottom > canvas.canvasy(canvas.winfo_height()):
+                canvas.yview_moveto((bottom - canvas.winfo_height()) / rows.winfo_height())
+
+        for channel, name in self.channel_names.items():
+            row = tk.Frame(rows, bg=FROST)
+            row.pack(fill="x")
+            fields = tk.Frame(row, bg=FROST)
+            def toggle(key=channel, area=fields):
+                if selected[key].get():
+                    area.pack(fill="x", padx=(28, 9))
+                else:
+                    area.pack_forget()
+                feedback.set("")
+            tk.Checkbutton(row, text=name, variable=selected[channel], command=toggle,
+                           padx=3, pady=4, **tick_style).pack(fill="x")
+            for key in monitor.CREDENTIAL_FIELDS[channel]:
+                field = tk.Frame(fields, bg=FROST)
+                field.pack(fill="x", pady=3)
+                label(field, labels[key][0], 10, MUTED).pack(side="left", padx=(0, 10))
+                entry = ttk.Entry(field, textvariable=draft[key], show="•")
+                entry.pack(side="left", fill="x", expand=True)
+                entry.bind("<FocusIn>", reveal_field)
+            toggle()
+        def bind_wheel(widget):
+            widget.bind("<MouseWheel>", wheel)
+            for child in widget.winfo_children():
+                bind_wheel(child)
+        bind_wheel(viewport)
+        label(panel, "", 9, color="#a91f30", textvariable=feedback).pack(anchor="w")
+        bar = tk.Frame(panel, bg=FROST)
         bar.pack(fill="x")
         def submit(test):
-            channel = selected.get()
-            credentials = dict(self.notice["credentials"])
-            credentials.update({key: draft[key].get().strip() for key in monitor.CREDENTIAL_FIELDS[channel]})
-            profile = dict(channel=channel, desktop=desktop.get(), credentials=credentials)
+            profile = dict(channels=[c for c in selected if selected[c].get()],
+                           credentials={key: var.get().strip() for key, var in draft.items()})
             try:
-                monitor.validate_credentials(channel, credentials)
+                for channel in monitor.profile_channels(profile):
+                    monitor.validate_credentials(channel, profile["credentials"])
                 if test:
                     self.test_notification(profile)
                     return
@@ -760,18 +874,24 @@ class App:
             self.dismiss()
             self.detail.set("通知配置已保存：" + self.notice_summary())
         self.draft_test = button(bar, "测试当前配置", lambda: submit(True))
-        self.draft_test.pack(side="left")
+        button(bar, "保存", lambda: submit(False), True).pack(side="right")
+        self.draft_test.pack(side="right", padx=8)
         if self.testing_notice:
             self.draft_test.configure(state="disabled")
-        button(bar, "保存", lambda: submit(False), True).pack(side="right")
-        button(bar, "取消", self.dismiss).pack(side="right")
-        render(True)
+
+        def position(_):
+            anchor = self.anchors["bell"]
+            below = self.root.winfo_height() - (anchor.winfo_rooty() - self.root.winfo_rooty() + anchor.winfo_height())
+            above = anchor.winfo_rooty() - self.root.winfo_rooty()
+            upward = below < panel.winfo_reqheight() and above > below
+            panel.place_configure(rely=0 if upward else 1, anchor="se" if upward else "ne")
+        panel.bind("<Configure>", position, add="+")
 
     def test_notification(self, profile=None):
         if self.testing_notice:
             return
         profile = self.notice if profile is None else profile
-        channels = monitor.notification_channels(profile["channel"], profile["desktop"])
+        channels = monitor.profile_channels(profile)
         credentials = profile["credentials"].copy()
         venues = "、".join(VENUES[self.campus][s].name for s, var in self.sports.items() if var.get())
         self.testing_notice = True
@@ -816,7 +936,7 @@ class App:
             self.test_button.configure(state="normal")
         if action == "run":
             self.main.configure(text="停止监控", command=self.stop, state="normal")
-            self.open_results()
+            self.expanded_days.clear()
         self.status.set({"bind":"正在绑定", "run":"正在启动", "inspect":"正在查询"}[action])
         self.detail.set("")
         threading.Thread(target=self.read_output, args=(self.proc,), daemon=True).start()
@@ -880,6 +1000,11 @@ class App:
                         self.render_results()
                 continue
             self.proc = None
+            if self.logout_pending:
+                self.logout_pending = False
+                self.status.set("已停止")
+                self.logout()
+                continue
             self.status.set("已停止" if self.stopping else "尚未启动")
             self.detail.set("")
             self.draw()
@@ -895,12 +1020,16 @@ class App:
                 box.configure(state="disabled")
                 button(dlg, "关闭", dlg.destroy).pack(anchor="e", pady=(8, 0))
             elif self.mode == "bind":
-                self.detail.set("账号已绑定，可以开始监控。")
-                messagebox.showinfo("账号绑定成功", self.detail.get(), parent=self.root)
+                note = "账号已绑定，可以开始监控。"
+                if any("厦大体育窗口仍打开" in line for line in self.lines):
+                    note += "厦大体育窗口仍打开，请手动关闭。"
+                self.detail.set(note)
         if self.proc and self.mode == "run" and not self.stopping and self.status.get() != "正在启动":
             current = monitor.now().strftime("%H:%M")
-            self.status.set("监控中" if self.hours[0] <= current <= self.hours[1] else "等待中 · " + self.hours[0] + " 开始检查")
-        self.root.after(180, self.tick)
+            state = "监控中" if self.hours[0] <= current <= self.hours[1] else "等待中 · " + self.hours[0] + " 开始检查"
+            if state != self.status.get():
+                self.status.set(state)
+        self.tick_job = self.root.after(180, self.tick)
 
     def close(self):
         if self.proc:

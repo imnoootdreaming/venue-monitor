@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass
 from urllib.parse import urlencode
 
+from xmu_sports import binding_log
 from xmu_sports.session import bootstrap, load_session, save_session
 from xmu_sports.service import (
     AuthenticationRequired, DETAIL_ROUTE, ORIGIN, ProbeError, ReadOnlyClient,
@@ -59,24 +60,42 @@ def load_monitor_session():
     return load_session(MONITOR_SESSION)
 
 
-def interactive_session(sport="badminton", campus="翔安"):
+def interactive_session(sport="badminton", campus="翔安", *, window=None):
     from xmu_sports.binding import BindingWindow
     venue = VENUES[campus][sport]
-    entry = BindingWindow().prepare(venue.label, venue.name, venue.stadium_id)
-    return bootstrap(ORIGIN + "/bdlp_h5_fitness_test/view/stadium/home.html?" + urlencode(entry))
+    if window is None:
+        window = BindingWindow()
+    with binding_log.step("小程序导航"):
+        entry = window.prepare(venue.label, venue.name, venue.stadium_id)
+    with binding_log.step("建立并验证登录会话"):
+        return bootstrap(ORIGIN + "/bdlp_h5_fitness_test/view/stadium/home.html?" + urlencode(entry))
 
 
 def bind_monitor(sports=("badminton",), campus="翔安"):
-    try:
-        session = interactive_session(sports[0], campus)
-        for sport in sports:
-            query_inventory(session, sport, campus)
-        session["query_verified"] = True
-        save_session(session, MONITOR_SESSION)
-    except ModuleNotFoundError as exc:
-        raise RuntimeError("绑定需要额外依赖，请使用 README 中的 uv 绑定命令") from exc
-    except ProbeError as exc:
-        raise RuntimeError(str(exc)) from None
+    with binding_log.attempt(campus, [VENUES[campus][s].label for s in sports]):
+        try:
+            from xmu_sports.binding import BindingWindow
+            with binding_log.step("初始化窗口控制"):
+                window = BindingWindow()
+            session = interactive_session(sports[0], campus, window=window)
+            for sport in sports:
+                with binding_log.step("验证场次查询：" + VENUES[campus][sport].name):
+                    query_inventory(session, sport, campus)
+            session["query_verified"] = True
+            with binding_log.step("加密保存会话"):
+                save_session(session, MONITOR_SESSION)
+        except ModuleNotFoundError as exc:
+            raise RuntimeError("绑定需要额外依赖，请使用 README 中的 uv 绑定命令") from exc
+        except ProbeError as exc:
+            raise RuntimeError(str(exc)) from None
+        try:
+            with binding_log.step("请求关闭厦大体育窗口"):
+                closed = window.close_after_binding()
+        except OSError:
+            closed = False
+        if not closed:
+            binding_log.LOG.warning("会话已保存，厦大体育窗口关闭未确认")
+        return closed
 
 
 def query_inventory(session, sport="badminton", campus="翔安"):
