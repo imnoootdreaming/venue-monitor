@@ -15,7 +15,7 @@ from collections import deque
 from pathlib import Path
 from tkinter import font as tkfont, messagebox, ttk
 
-from PIL import Image, ImageDraw, ImageFilter, ImageTk
+from PIL import Image, ImageDraw, ImageTk
 
 import monitor
 from xmu_sports.session import load_session
@@ -25,7 +25,7 @@ from http_inventory import MONITOR_SESSION, VENUES
 ROOT = Path(__file__).resolve().parent
 PREFS = ROOT / ".runtime" / "desktop-preferences.json"
 BG, WHITE, INK, MUTED, BLUE = "#f2f5f9", "#ffffff", "#192943", "#586780", "#1168eb"
-FROST, FROST_HOVER = "#eff4f9", "#dbe9fa"
+MENU_BG, MENU_HOVER = "#e8eef5", "#d6e4f5"
 FONT = "微软雅黑"
 
 
@@ -105,60 +105,49 @@ def label(parent, text, size=11, color=INK, **kwargs):
 
 
 def button(parent, text, command, primary=False):
-    bg = BLUE if primary else (FROST if parent["bg"] == FROST else WHITE)
+    bg = BLUE if primary else (MENU_BG if parent["bg"] == MENU_BG else WHITE)
     return tk.Button(parent, text=text, command=command, font=(FONT, 11, "bold"),
                      bg=bg, fg=WHITE if primary else INK, activebackground="#dae6fa",
                      relief="flat", bd=0, padx=13, pady=5, cursor="hand2")
 
 
-def glass_image(parent, width, height, outside, hover=False, density=1):
-    scale = parent.winfo_fpixels("1i") / 96
-    # Composite a frosted tint and soft edge over the header's background.
-    w, h = width * density, height * density
-    rim = (density, density, w - density - 1, h - 3*density)
-    radius = min(h // 2, round(9 * scale * density))
-    mask = Image.new("L", (w, h))
-    ImageDraw.Draw(mask).rounded_rectangle(rim, radius, fill=255)
-    shadow = Image.new("L", (w, h))
-    ImageDraw.Draw(shadow).rounded_rectangle((density, 2*density, w-density-1, h-density-1), radius, fill=60)
-    image = Image.new("RGB", (w, h), outside)
-    image.paste("#788ca5", mask=shadow.filter(ImageFilter.GaussianBlur(1.6*density)))
-    tint = Image.linear_gradient("L").resize((w, h))
-    frost = Image.composite(Image.new("RGB", (w, h), FROST_HOVER if hover else "#e5edf5"),
-                            Image.new("RGB", (w, h), "#fcfeff"), tint)
-    image.paste(frost, mask=mask)
-    ImageDraw.Draw(image).rounded_rectangle(rim, radius, outline="#fbfdff", width=density)
-    return ImageTk.PhotoImage(image.resize((width, height), Image.Resampling.LANCZOS), master=parent)
+def round_controls(root):
+    """Clip Windows controls to rounded rectangles, retaining native input and focus."""
+    if sys.platform != "win32":
+        return
+    import ctypes
+    from ctypes import wintypes
 
+    gdi = ctypes.windll.gdi32
+    create = gdi.CreateRoundRectRgn
+    create.argtypes = [ctypes.c_int] * 6
+    create.restype = wintypes.HANDLE
+    set_region = ctypes.windll.user32.SetWindowRgn
+    set_region.argtypes = [wintypes.HWND, wintypes.HANDLE, wintypes.BOOL]
+    delete = gdi.DeleteObject
+    delete.argtypes = [wintypes.HANDLE]
+    scale = root.winfo_fpixels("1i") / 96
 
-
-def glass_panel(parent, outside):
-    panel = tk.Frame(parent, bg=FROST, padx=10, pady=8, bd=0)
-    backdrop = tk.Label(panel, bg=outside, bd=0, highlightthickness=0)
-    backdrop.place(x=0, y=0, relwidth=1, relheight=1, bordermode="outside")
-    backdrop.lower()
     def resize(event):
-        if event.width >= 12 and event.height >= 12:
-            backdrop.image = glass_image(panel, event.width, event.height, outside)
-            backdrop.configure(image=backdrop.image)
-    panel.bind("<Configure>", resize)
-    return panel
+        w, h = event.width, event.height
+        radius = 11 if event.widget.winfo_class() == "RoundedPanel" else 7
+        diameter = min(round(2 * radius * scale), w, h)
+        if diameter < 2:
+            return
+        region = create(0, 0, w+1, h+1, diameter, diameter)
+        # Windows owns the region after a successful SetWindowRgn.
+        if region and not set_region(event.widget.winfo_id(), region, True):
+            delete(region)
+
+    for name in ("Button", "Checkbutton", "TEntry", "Treeview", "TScrollbar",
+                 "Text", "RoundedPanel"):
+        root.bind_class(name, "<Configure>", resize, add="+")
 
 
 def account_menu_item(panel, caption, command):
-    face = tkfont.Font(family=FONT, size=10)
-    scale = panel.winfo_fpixels("1i") / 96
-    width = face.measure(caption) + round(24 * scale)
-    height = max(face.metrics("linespace") + round(10 * scale), round(32 * scale))
-
-    normal, hover = [glass_image(panel, width, height, BG, state, density=3) for state in (False, True)]
-    item = tk.Button(panel, text=caption, font=face, fg=INK, activeforeground=BLUE,
-                     image=normal, compound="center", bg=BG, activebackground=BG,
-                     bd=0, relief="flat", highlightthickness=0, padx=0, pady=0,
-                     cursor="hand2", command=command)
-    item.bind("<Enter>", lambda _: item.configure(image=hover, fg=BLUE))
-    item.bind("<Leave>", lambda _: item.configure(image=normal, fg=INK))
-    item.pack()
+    tk.Button(panel, text=caption, command=command, bg=MENU_BG, fg=INK,
+              activebackground=MENU_HOVER, activeforeground=BLUE, relief="flat",
+              bd=0, padx=12, pady=5, font=(FONT, 10), cursor="hand2").pack()
 
 
 def rounded_row(parent):
@@ -185,6 +174,7 @@ class App:
     def __init__(self, root):
         global FONT
         self.root = root
+        round_controls(root)
         families = set(tkfont.families(root))
         FONT = next((name for name in ("PingFang SC", "苹方-简", "微软雅黑") if name in families),
                     "Microsoft YaHei UI")
@@ -469,7 +459,7 @@ class App:
         return summary + "   ▾"
 
     def open_results(self):
-        self.results = tk.Frame(self.body, bg=WHITE, padx=13, pady=9)
+        self.results = tk.Frame(self.body, class_="RoundedPanel", bg=WHITE, padx=13, pady=9)
         self.results.pack(fill="x", pady=(3, 0))
         self.render_results()
 
@@ -496,8 +486,13 @@ class App:
         for idx, (sport, observations) in enumerate(data["sports"].items()):
             row = idx*2+2
             tk.Frame(table, bg="#e5eaf0", height=1).grid(row=row-1, columnspan=3, sticky="ew", pady=4)
-            label(table, VENUES[data["campus"]][sport].label, image=self.result_icons[sport],
-                  compound="left", padx=4).grid(row=row, column=0, sticky="nw", padx=(0, 14))
+            name = tk.Frame(table, bg=WHITE)
+            name.grid(row=row, column=0, sticky="nw", padx=(0, 14))
+            icon = self.result_icons[sport]
+            tk.Label(name, image=icon, bg=WHITE, bd=0).pack(side="left", padx=(4, 2))
+            caption = label(name, VENUES[data["campus"]][sport].label, 10)
+            caption.pack(side="left")
+            first_line_offset = max(0, (icon.height()-caption.winfo_reqheight())//2)
             for col, day in enumerate(data["days"], 1):
                 record = observations.get(day, {"error": "尚未返回"})
                 choices = record.get("slots", [])
@@ -509,7 +504,7 @@ class App:
                     if "error" in record:
                         color = "#915817"
                 cell = tk.Frame(table, bg=WHITE)
-                cell.grid(row=row, column=col, sticky="new")
+                cell.grid(row=row, column=col, sticky="new", pady=(first_line_offset, 0))
                 entry = label(cell, "\n".join(values), 10, color, justify="left", wraplength=190)
                 entry.pack(anchor="w")
                 cell.bind("<Configure>", lambda e, w=entry: w.configure(wraplength=max(50, e.width-5)))
@@ -580,10 +575,9 @@ class App:
         self.open_key = key
         if key == "bell":
             self.anchors[key].configure(text=self.notice_summary() + "   ▴", fg=BLUE)
-        if key == "account":
-            self.panel = tk.Frame(self.root, bg=BG, bd=0, highlightthickness=0)
-        else:
-            self.panel = glass_panel(self.root, BG)
+        compact = key == "account"
+        self.panel = tk.Frame(self.root, class_="RoundedPanel", bg=MENU_BG, bd=0,
+                              padx=0 if compact else 10, pady=0 if compact else 8)
         anchor = self.anchors[key]
         self.panel.place(in_=anchor, relx=1, rely=1, anchor="ne", bordermode="outside")
         self.panel.lift()
@@ -606,16 +600,16 @@ class App:
             return
         dlg.place_configure(height=1)
         # Keep the list and footer at full size while their parent reveals them.
-        content = tk.Frame(dlg, bg=FROST)
+        content = tk.Frame(dlg, bg=MENU_BG)
         content.place(x=0, y=0)
-        viewport = tk.Frame(content, bg=FROST)
+        viewport = tk.Frame(content, bg=MENU_BG)
         viewport.pack(fill="x")
-        canvas = tk.Canvas(viewport, bg=FROST, bd=0, highlightthickness=0)
+        canvas = tk.Canvas(viewport, bg=MENU_BG, bd=0, highlightthickness=0)
         scrollbar = ttk.Scrollbar(viewport, orient="vertical", command=canvas.yview)
         scrollbar.pack(side="right", fill="y")
         canvas.pack(side="left", fill="x", expand=True)
         canvas.configure(yscrollcommand=scrollbar.set)
-        rows = tk.Frame(canvas, bg=FROST)
+        rows = tk.Frame(canvas, bg=MENU_BG)
         canvas.create_window(0, 0, anchor="nw", window=rows)
         def scroll(event):
             if event.delta:
@@ -635,8 +629,8 @@ class App:
             v = choices[p] = tk.BooleanVar(value=p in self.slots(sport))
             off, on = self.indicators[None]
             check = tk.Checkbutton(rows, text=p, variable=v, image=off, selectimage=on,
-                                   indicatoron=False, compound="left", anchor="w", bg=FROST,
-                                   activebackground=FROST_HOVER, selectcolor=FROST, relief="flat",
+                                   indicatoron=False, compound="left", anchor="w", bg=MENU_BG,
+                                   activebackground=MENU_HOVER, selectcolor=MENU_BG, relief="flat",
                                    offrelief="flat", overrelief="flat", bd=0, cursor="hand2", padx=6, pady=3)
             check.pack(fill="x")
             check.bind("<MouseWheel>", scroll)
@@ -648,7 +642,7 @@ class App:
                          height=min(3, len(choices))*row_height,
                          yscrollincrement=row_height)
         rows.bind("<Configure>", lambda _: canvas.configure(scrollregion=canvas.bbox("all")))
-        bar = tk.Frame(content, bg=FROST)
+        bar = tk.Frame(content, bg=MENU_BG)
         bar.pack(fill="x", pady=(12, 0))
         error = tk.StringVar()
         def apply():
@@ -695,22 +689,23 @@ class App:
         draft = list(self.hours) if clock else [f"{min(self.minutes, 60)} 分钟"]
         captions = ["开始", "结束"] if clock else [""]
         active = 0
-        header = tk.Frame(panel, bg=FROST)
+        header = tk.Frame(panel, bg=MENU_BG)
         header.pack(fill="x")
         if not clock:
-            search_bar = tk.Frame(panel, bg=FROST)
+            search_bar = tk.Frame(panel, bg=MENU_BG)
             search_bar.pack(fill="x", pady=(0, 4))
             label(search_bar, "搜索分钟数", 10).pack(side="left", padx=(0, 6))
             query = tk.StringVar()
             search = ttk.Entry(search_bar, textvariable=query, width=9)
             search.pack(side="left", expand=True, fill="x")
-        listing = tk.Frame(panel, bg=FROST)
+        listing = tk.Frame(panel, bg=MENU_BG)
         listing.pack(fill="x")
         off, on = self.indicators[None]
         style = ttk.Style(panel)
-        style.configure("CheckMenu.Treeview", font=(FONT, 11, "bold"), background=FROST,
-                        fieldbackground=FROST, borderwidth=0, rowheight=off.height()+4)
-        style.map("CheckMenu.Treeview", background=[("selected", FROST_HOVER)], foreground=[("selected", INK)])
+        style.configure("CheckMenu.Treeview", font=(FONT, 11, "bold"), background=MENU_BG,
+                        fieldbackground=MENU_BG, borderwidth=0, rowheight=off.height()+4)
+        style.layout("CheckMenu.Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
+        style.map("CheckMenu.Treeview", background=[("selected", MENU_BG)], foreground=[("selected", BLUE)])
         tree = ttk.Treeview(listing, show="tree", height=3, style="CheckMenu.Treeview", selectmode="browse")
         tree.column("#0", width=220, stretch=True)
         tree.pack(side="left", fill="x", expand=True)
@@ -768,7 +763,7 @@ class App:
                 self.minutes = int(draft[0].split()[0])
                 finish(draft[0])
         tree.bind("<Return>", lambda _: apply())
-        bar = tk.Frame(panel, bg=FROST)
+        bar = tk.Frame(panel, bg=MENU_BG)
         bar.pack(fill="x", pady=(4, 0))
         label(bar, "", 9, color=MUTED, textvariable=error).pack(side="left")
         save = button(bar, "保存", apply, True)
@@ -821,19 +816,19 @@ class App:
         }
         off, on = self.indicators[None]
         tick_style = dict(indicatoron=False, image=off, selectimage=on, compound="left",
-                          selectcolor=FROST, bg=FROST, activebackground=FROST_HOVER, anchor="w",
+                          selectcolor=MENU_BG, bg=MENU_BG, activebackground=MENU_HOVER, anchor="w",
                           relief="flat", offrelief="flat", overrelief="flat", bd=0, cursor="hand2")
         feedback = tk.StringVar()
-        viewport = tk.Frame(panel, bg=FROST)
+        viewport = tk.Frame(panel, bg=MENU_BG)
         viewport.pack(fill="x")
         scale = self.root.winfo_fpixels("1i") / 96
         canvas = tk.Canvas(viewport, width=round(285 * scale), height=round(174 * scale),
-                           bg=FROST, bd=0, highlightthickness=0, yscrollincrement=8)
+                           bg=MENU_BG, bd=0, highlightthickness=0, yscrollincrement=8)
         scroll = ttk.Scrollbar(viewport, command=canvas.yview)
         scroll.pack(side="right", fill="y")
         canvas.pack(side="left", fill="both", expand=True)
         canvas.configure(yscrollcommand=scroll.set)
-        rows = tk.Frame(canvas, bg=FROST)
+        rows = tk.Frame(canvas, bg=MENU_BG)
         window = canvas.create_window(0, 0, anchor="nw", window=rows)
         canvas.bind("<Configure>", lambda e: canvas.itemconfigure(window, width=e.width))
         rows.bind("<Configure>", lambda _: canvas.configure(scrollregion=canvas.bbox("all")))
@@ -851,9 +846,9 @@ class App:
                 canvas.yview_moveto((bottom - canvas.winfo_height()) / rows.winfo_height())
 
         for channel, name in self.channel_names.items():
-            row = tk.Frame(rows, bg=FROST)
+            row = tk.Frame(rows, bg=MENU_BG)
             row.pack(fill="x")
-            fields = tk.Frame(row, bg=FROST)
+            fields = tk.Frame(row, bg=MENU_BG)
             def toggle(key=channel, area=fields):
                 if selected[key].get():
                     area.pack(fill="x", padx=(28, 9))
@@ -863,7 +858,7 @@ class App:
             tk.Checkbutton(row, text=name, variable=selected[channel], command=toggle,
                            padx=3, pady=4, **tick_style).pack(fill="x")
             for key in monitor.CREDENTIAL_FIELDS[channel]:
-                field = tk.Frame(fields, bg=FROST)
+                field = tk.Frame(fields, bg=MENU_BG)
                 field.pack(fill="x", pady=3)
                 label(field, labels[key][0], 10, MUTED).pack(side="left", padx=(0, 10))
                 entry = ttk.Entry(field, textvariable=draft[key], show="•")
@@ -876,7 +871,7 @@ class App:
                 bind_wheel(child)
         bind_wheel(viewport)
         label(panel, "", 9, color="#a91f30", textvariable=feedback).pack(anchor="w")
-        bar = tk.Frame(panel, bg=FROST)
+        bar = tk.Frame(panel, bg=MENU_BG)
         bar.pack(fill="x")
         def submit(test):
             profile = dict(channels=[c for c in selected if selected[c].get()],
